@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/spf13/cobra"
 )
 
@@ -22,10 +21,11 @@ var relayInitCmd = &cobra.Command{
 	Use:   "init",
 	Short: "配置中继服务器连接",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Load()
+		cfg, unlock, err := beginRelayEdit()
 		if err != nil {
 			return err
 		}
+		defer unlock()
 		cfg.Relay.Server = relayInitServer
 		cfg.Relay.Token = relayInitToken
 		if err := cfg.Save(); err != nil {

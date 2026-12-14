@@ -29,10 +29,11 @@ var relayAddCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
 
-		cfg, err := config.Load()
+		cfg, unlock, err := beginRelayEdit()
 		if err != nil {
 			return err
 		}
+		defer unlock()
 		if cfg.Relay.Server == "" {
 			return fmt.Errorf("未配置中继服务器，请先执行 cftunnel relay init")
 		}

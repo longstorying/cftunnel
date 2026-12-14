@@ -12,241 +12,102 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var (
-	wizardDomain string
-	wizardPort   string
-	wizardName   string
-)
-
 func init() {
-	wizardCmd.Flags().StringVar(&wizardDomain, "domain", "", "完整域名 (如 chat.example.com)")
-	wizardCmd.Flags().StringVar(&wizardPort, "port", "", "本地服务端口")
-	wizardCmd.Flags().StringVar(&wizardName, "name", "", "路由名称 (默认使用域名前缀)")
-	bindAuthFlags(wizardCmd)
+	wizardCmd.Flags().String("tunnel", "", "新建隧道的名称；如已有隧道将复用，不能改名")
+	wizardCmd.Flags().String("domain", "", "精确域名，如 wiki.example.com")
+	wizardCmd.Flags().String("port", "", "本地 127.0.0.1 上的 HTTP 端口")
+	wizardCmd.Flags().String("name", "", "路由名称（默认使用域名前缀）")
+	bindAccessFlags(wizardCmd)
 	rootCmd.AddCommand(wizardCmd)
 }
 
 var wizardCmd = &cobra.Command{
 	Use:   "wizard",
-	Short: "交互式引导，一条命令完成全部配置",
-	Long: `交互式引导，一条命令完成 Tunnel 创建和路由添加。
-
-如果已有配置，会自动跳过已完成的步骤，用户只需提供新增的路由信息。
-
-示例:
-  cftunnel wizard                          # 交互模式
-  cftunnel wizard --domain chat.example.com --port 8080  # 命令行模式`,
-	RunE: runWizard,
+	Short: "引导创建隧道、配置 Access 和 DNS 并启动",
+	Long: "为命名域名建立 Cloudflare Access 保护。无参数时交互输入。\n" +
+		"指定路由参数时，须同时提供 --domain、--port 和 --allow-email。\n" +
+		"使用组织现有登录方式，不自动启用邮件验证码；已有 DNS 或冲突策略不会被覆盖。\n" + cloudSetupHelp,
+	Example: "  cftunnel wizard\n  cftunnel wizard --tunnel office --domain wiki.example.com --port 8080 --allow-email alice@example.com",
+	Args:    cobra.NoArgs,
+	RunE:    runWizard,
 }
 
-func runWizard(cmd *cobra.Command, args []string) error {
-	auth, err := authFromFlags(cmd, false)
+func wizardRoute(cmd *cobra.Command) (config.RouteConfig, []string, error) {
+	domain, _ := cmd.Flags().GetString("domain")
+	port, _ := cmd.Flags().GetString("port")
+	name, _ := cmd.Flags().GetString("name")
+	var emails []string
+	var err error
+	if cmd.Flags().Changed("domain") || cmd.Flags().Changed("port") || cmd.Flags().Changed("name") || cmd.Flags().Changed("allow-email") {
+		emails, err = accessEmails(cmd)
+		if err != nil {
+			return config.RouteConfig{}, nil, err
+		}
+	} else {
+		var allowed string
+		if err := huh.NewForm(huh.NewGroup(
+			huh.NewInput().Title("精确域名").Value(&domain).Placeholder("wiki.example.com"),
+			huh.NewInput().Title("127.0.0.1 上的 HTTP 端口").Value(&port).Placeholder("8080"),
+			huh.NewInput().Title("路由名称（默认使用域名前缀）").Value(&name),
+			huh.NewInput().Title("Access 登录邮箱（多个邮箱用英文逗号分隔）").Value(&allowed),
+		)).Run(); err != nil {
+			return config.RouteConfig{}, nil, err
+		}
+		emails, err = cfapi.NormalizeAccessEmails(strings.Split(allowed, ","))
+		if err != nil {
+			return config.RouteConfig{}, nil, err
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		name, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(domain)), ".")
+	}
+	route, err := newCloudRoute(name, domain, port)
+	return route, emails, err
+}
+
+func runWizard(cmd *cobra.Command, _ []string) error {
+	// Collect and validate all publication parameters before creating a tunnel.
+	route, emails, err := wizardRoute(cmd)
 	if err != nil {
 		return err
 	}
-	fmt.Println("╔════════════════════════════════════════╗")
-	fmt.Println("║     Cloudflare Tunnel 向导            ║")
-	fmt.Println("╚════════════════════════════════════════╝")
-	fmt.Println()
-
-	// ============ 第1步: 加载或创建配置 ============
 	cfg, credentials, unlock, err := beginCloudEdit()
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	// ============ 第2步: 配置认证信息 ============
+	tunnelName, _ := cmd.Flags().GetString("tunnel")
+	tunnelName = strings.TrimSpace(tunnelName)
+	if cfg.Tunnel.ID != "" && tunnelName != "" && cfg.Tunnel.Name != tunnelName {
+		return fmt.Errorf("已配置隧道 %s，不能改绑为 %s", cfg.Tunnel.Name, tunnelName)
+	}
+	if cfg.Tunnel.ID == "" && tunnelName == "" {
+		if err := huh.NewInput().Title("新建隧道的名称").Value(&tunnelName).Run(); err != nil {
+			return err
+		}
+	}
 	if credentials.APIToken == "" || credentials.AccountID == "" {
-		fmt.Println("📋 第1步: 配置 Cloudflare 认证信息")
-		fmt.Println("   (如果已有配置，可以直接按回车跳过)")
-		fmt.Println()
-
-		var apiToken, accountID string
-		err := huh.NewForm(
-			huh.NewGroup(
-				huh.NewInput().Title("API Token").Value(&apiToken).
-					Placeholder("从 https://dash.cloudflare.com/profile/api-tokens 创建"),
-				huh.NewInput().Title("Account ID").Value(&accountID).
-					Placeholder("32位字符，从 Cloudflare  dashboard 获取"),
-			),
-		).Run()
-		if err != nil {
-			return err
-		}
-
-		if strings.TrimSpace(apiToken) != "" {
-			credentials.APIToken = strings.TrimSpace(apiToken)
-			cfg.Auth.APIToken = credentials.APIToken
-		}
-		if strings.TrimSpace(accountID) != "" {
-			credentials.AccountID = strings.TrimSpace(accountID)
-			cfg.Auth.AccountID = credentials.AccountID
-		}
-
-		if credentials.APIToken == "" || credentials.AccountID == "" {
-			return fmt.Errorf("API Token 和 Account ID 不能同时为空")
-		}
-
-		if err := cfg.Save(); err != nil {
-			return err
-		}
-		fmt.Println("✓ 认证信息已保存")
-		fmt.Println()
+		fmt.Println(cloudSetupHelp)
 	}
-
-	// ============ 第3步: 创建 Tunnel (如果不存在) ============
-	if cfg.Tunnel.ID == "" {
-		fmt.Println("📋 第2步: 创建 Tunnel")
-		fmt.Println()
-
-		var tunnelName string
-		err := huh.NewForm(
-			huh.NewGroup(
-				huh.NewInput().Title("Tunnel 名称").Value(&tunnelName).
-					Placeholder("如: my-tunnel"),
-			),
-		).Run()
-		if err != nil {
-			return err
-		}
-
-		tunnelName = strings.TrimSpace(tunnelName)
-		if tunnelName == "" {
-			return fmt.Errorf("Tunnel 名称不能为空")
-		}
-
-		fmt.Printf("正在创建 Tunnel: %s\n", tunnelName)
-		client := cfapi.New(credentials.APIToken, credentials.AccountID)
-		ctx := cmd.Context()
-
-		tunnel, err := client.CreateTunnel(ctx, tunnelName)
-		if err != nil {
-			return fmt.Errorf("创建 Tunnel 失败: %w", err)
-		}
-
-		// 获取 tunnel token
-		tunnelToken, err := client.GetTunnelToken(ctx, tunnel.ID)
-		if err != nil {
-			return fmt.Errorf("获取 Tunnel Token 失败: %w", err)
-		}
-
-		cfg.Tunnel = config.TunnelConfig{
-			ID:    tunnel.ID,
-			Name:  tunnelName,
-			Token: tunnelToken,
-		}
-		if err := cfg.Save(); err != nil {
-			return err
-		}
-		fmt.Printf("✓ Tunnel 创建成功: %s\n", tunnelName)
-		fmt.Println()
-	} else {
-		fmt.Printf("✓ 已有 Tunnel: %s (%s)\n", cfg.Tunnel.Name, cfg.Tunnel.ID)
-		fmt.Println()
+	if err := promptCloudCredentials(cfg, &credentials); err != nil {
+		return err
 	}
-
-	// ============ 添加路由 ============
 	client := cfapi.New(credentials.APIToken, credentials.AccountID)
-	ctx := cmd.Context()
-
-	// 获取域名和端口
-	domain := strings.TrimSpace(wizardDomain)
-	port := strings.TrimSpace(wizardPort)
-	routeName := strings.TrimSpace(wizardName)
-
-	if domain == "" || port == "" {
-		fmt.Println("📋 第3步: 添加路由")
-		fmt.Println()
-
-		err := huh.NewForm(
-			huh.NewGroup(
-				huh.NewInput().Title("域名").Value(&domain).
-					Placeholder("如: chat.example.com"),
-				huh.NewInput().Title("本地端口").Value(&port).
-					Placeholder("如: 8080"),
-				huh.NewInput().Title("路由名称(可选)").Value(&routeName).
-					Placeholder("默认使用域名前缀"),
-			),
-		).Run()
-		if err != nil {
+	if cfg.Tunnel.ID == "" {
+		if err := createCloudTunnel(cmd.Context(), client, cfg, tunnelName); err != nil {
 			return err
 		}
 	}
-
-	domain = strings.TrimSpace(domain)
-	port = strings.TrimSpace(port)
-	routeName = strings.TrimSpace(routeName)
-
-	if domain == "" || port == "" {
-		return fmt.Errorf("域名和端口不能为空")
-	}
-
-	// 生成路由名称
-	if routeName == "" {
-		// 从域名提取前缀，如 chat.example.com -> chat
-		parts := strings.Split(domain, ".")
-		if len(parts) >= 2 {
-			routeName = parts[0]
-		} else {
-			routeName = domain
-		}
-	}
-
-	serviceURL := "http://localhost:" + port
-	route := config.RouteConfig{Name: routeName, Hostname: domain, Service: serviceURL, Auth: auth}
-	if _, err := ingressRules(append(cfg.Routes, route), cloudGatewayPort(cfg.Tunnel.ID)); err != nil {
+	if err := addAccessRoute(cmd.Context(), client, cfg, route, emails, cfg.Save); err != nil {
 		return err
 	}
-
-	fmt.Printf("正在添加路由: %s -> %s\n", domain, serviceURL)
-
-	// 查找 Zone
-	zone, err := findZoneForDomain(client, ctx, domain)
-	if err != nil {
-		return err
-	}
-	if err := reserveProtectedHost(client, ctx, cfg, route); err != nil {
-		return err
-	}
-
-	// 创建 DNS CNAME 记录
-	target := cfg.Tunnel.ID + ".cfargotunnel.com"
-	fmt.Printf("正在创建 DNS 记录: %s -> %s\n", domain, target)
-	recordID, err := client.CreateCNAME(ctx, zone.ID, domain, target)
-	if err != nil {
-		return err
-	}
-
-	route.ZoneID, route.DNSRecordID = zone.ID, recordID
-
-	// 保存路由
-	cfg.Routes = append(cfg.Routes, route)
-	if err := cfg.Save(); err != nil {
-		return err
-	}
-
-	// 未启动时由托管进程先建立鉴权网关再同步；启动失败不能报告可访问。
+	unlock()
 	if !daemon.Running() && !service.New().Running() {
-		unlock()
 		if err := launchCloudRunner(cfg); err != nil {
-			return fmt.Errorf("路由已保存，启动隧道失败: %w", err)
+			return fmt.Errorf("Access 路由已保存，但隧道启动失败；请执行 cftunnel up 重试: %w", err)
 		}
-	} else if auth == nil {
-		if err := pushIngress(client, ctx, cfg); err != nil {
-			return fmt.Errorf("推送 ingress 失败: %w", err)
-		}
-	} else if cloudGatewayPort(cfg.Tunnel.ID) == 0 {
-		return fmt.Errorf("路由已保存，鉴权网关未运行；请停止旧进程或卸载系统服务后执行 cftunnel up")
 	}
-
-	fmt.Println("╔════════════════════════════════════════╗")
-	fmt.Println("║            ✅ 全部完成!                 ║")
-	fmt.Println("╚════════════════════════════════════════╝")
-	fmt.Printf("路由已添加: %s -> %s\n", domain, serviceURL)
-	fmt.Printf("外网访问: https://%s\n", domain)
-	fmt.Println()
-	fmt.Println("提示: 使用 cftunnel status 查看状态")
-
+	fmt.Printf("Access 路由已配置: https://%s → %s；请验证登录和拒绝访问，并用 cftunnel status 检查状态。\n", route.Hostname, route.Service)
 	return nil
 }

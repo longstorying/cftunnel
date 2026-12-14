@@ -13,8 +13,9 @@ import (
 )
 
 func init() {
-	route := &cobra.Command{Use: "route", Short: "单独启停一条 Cloud 路由，不重启隧道"}
+	route := &cobra.Command{Use: "route", Short: "单独启停 Cloud 路由或配置 Cloudflare Access"}
 	route.AddCommand(
+		newRouteAccessCmd(),
 		&cobra.Command{
 			Use: "start <名称>", Aliases: []string{"enable", "up"},
 			Short: "启用现有路由（不会启动整个隧道）", Args: cobra.ExactArgs(1),
@@ -40,15 +41,11 @@ func routeState(enabled bool) string {
 	return "已停用"
 }
 
-func authMode(auth *config.AuthProxy) string {
-	switch {
-	case auth == nil:
-		return "none"
-	case auth.BearerSHA256 != "":
-		return "bearer"
-	default:
-		return "password"
+func authMode(r config.RouteConfig) string {
+	if r.ValidateAccess() != nil {
+		return "unconfigured"
 	}
+	return "access"
 }
 
 // Cloudflare 更新替换整个 ingress；读、改、推送期间避免其他 CLI 覆盖改动。
@@ -74,39 +71,68 @@ func changeRoute(ctx context.Context, name string, enabled bool) error {
 	if cfg.Tunnel.ID == "" {
 		return fmt.Errorf("尚未配置 Cloud 隧道")
 	}
+	if err := requireCloudCredentials(credentials); err != nil {
+		return err
+	}
 	client := cfapi.New(credentials.APIToken, credentials.AccountID)
-	port := cloudGatewayPort(cfg.Tunnel.ID)
-	if err := setRouteEnabled(ctx, client, cfg, name, enabled, port, cfg.Save); err != nil {
+	if err := setRouteEnabled(ctx, client, cfg, name, enabled, cfg.Save); err != nil {
 		return err
 	}
 	fmt.Printf("Cloud 路由 %s %s，DNS 和其他路由保持不变\n", name, routeState(enabled))
-	warnPendingAuth(cfg, port)
 	return nil
 }
 
-// 即使状态未变也重发规则，允许重试上一次超时的同步；不反复写本地文件。
-func setRouteEnabled(ctx context.Context, client ingressClient, cfg *config.Config, name string, enabled bool, port int, save func() error) error {
+// 停用先写本地意图再推送。若远端响应丢失，下次任何同步都必须继续发布 404。
+// 启用则先确认远端 Access 校验；失败时恢复 404，而不是把状态默认为已启用。
+func setRouteEnabled(ctx context.Context, client verifiedIngressClient, cfg *config.Config, name string, enabled bool, save func() error) error {
 	route := cfg.FindRoute(name)
 	if route == nil {
 		return fmt.Errorf("Cloud 路由 %s 不存在", name)
 	}
 	previous := route.Disabled
 	route.Disabled = !enabled
-	if err := pushIngressWithGateway(client, ctx, cfg, port); err != nil {
+	rules, err := ingressRules(cfg.Routes)
+	if err != nil {
 		route.Disabled = previous
-		return fmt.Errorf("同步 ingress 失败，本地状态未变；可重试本命令: %w", err)
+		return err
 	}
-	if previous == route.Disabled {
+	if !enabled {
+		if !previous {
+			if err := save(); err != nil {
+				route.Disabled = previous
+				return fmt.Errorf("无法保存停用状态，未修改远端: %w", err)
+			}
+		}
+		if err := client.PushIngressConfig(ctx, cfg.Tunnel.ID, rules); err != nil {
+			return fmt.Errorf("本地已标记停用，但远端 404 未确认，路由仍可能可访问；请重试停用: %w", err)
+		}
 		return nil
 	}
-	if err := save(); err != nil {
+
+	// 即使已经启用，也只读核对当前应用和邮箱策略后再重新同步。
+	// 不让其他路由的策略变化阻塞这条路由的单独启停。
+	if err := client.VerifyAccess(ctx, route.Hostname, route.Access); err != nil {
 		route.Disabled = previous
-		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		if undo := pushIngressWithGateway(client, rollback, cfg, port); undo != nil {
-			return fmt.Errorf("保存配置失败: %w；远端回滚也失败: %v，请核对状态并重新同步", err, undo)
-		}
-		return fmt.Errorf("保存配置失败，远端规则已回滚: %w", err)
+		return fmt.Errorf("无法确认路由 %s 当前的 Access 应用和策略，未推送入口配置: %w", name, err)
 	}
-	return nil
+	err = client.PushIngressConfig(ctx, cfg.Tunnel.ID, rules)
+	if !previous {
+		if err != nil {
+			return fmt.Errorf("启用状态同步未确认，请重试: %w", err)
+		}
+		return nil
+	}
+	if err == nil {
+		err = save()
+	}
+	if err == nil {
+		return nil
+	}
+	route.Disabled = true
+	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	if undo := pushIngress(client, rollback, cfg); undo != nil {
+		return fmt.Errorf("启用失败: %w；远端回滚也失败: %v，路由仍可能可访问，请立即重试停用", err, undo)
+	}
+	return fmt.Errorf("启用失败，已恢复远端 404: %w", err)
 }

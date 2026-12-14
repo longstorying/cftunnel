@@ -62,7 +62,7 @@ type RuleStatus struct {
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "查看隧道状态（Cloud + Relay）",
+	Short: "查看进程及本地路由目标状态（不查询远端策略）",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
@@ -99,8 +99,8 @@ func buildStatus(cfg *config.Config) StatusOutput {
 				Name:     r.Name,
 				Hostname: r.Hostname,
 				Service:  r.Service,
-				Auth:     r.Auth != nil,
-				AuthMode: authMode(r.Auth),
+				Auth:     r.ValidateAccess() == nil,
+				AuthMode: authMode(r),
 				Enabled:  !r.Disabled,
 			})
 		}
@@ -138,7 +138,7 @@ func printStatus(out StatusOutput) {
 
 	if out.Cloud != nil {
 		cs := out.Cloud
-		fmt.Println("Cloud 模式")
+		fmt.Println("Cloud 模式（路由为本地目标状态，非远端确认）")
 		fmt.Printf("  隧道: %s (%s)\n", cs.TunnelName, cs.TunnelID)
 		if cs.Running {
 			fmt.Printf("  状态: ✓ 运行中 (PID: %d)\n", cs.PID)
@@ -147,10 +147,7 @@ func printStatus(out StatusOutput) {
 		}
 		fmt.Printf("  路由: %d 条\n", len(cs.Routes))
 		for _, r := range cs.Routes {
-			auth := ""
-			if r.Auth {
-				auth = " [" + r.AuthMode + "]"
-			}
+			auth := " [" + r.AuthMode + "]"
 			fmt.Printf("    %s [%s] %s → %s%s\n", r.Name, routeState(r.Enabled), r.Hostname, r.Service, auth)
 		}
 	}

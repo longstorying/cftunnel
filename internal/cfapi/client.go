@@ -3,6 +3,8 @@ package cfapi
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"time"
 
 	cf "github.com/cloudflare/cloudflare-go/v6"
 	"github.com/cloudflare/cloudflare-go/v6/option"
@@ -16,7 +18,16 @@ type Client struct {
 
 func New(apiToken, accountID string) *Client {
 	return &Client{
-		api:       cf.NewClient(option.WithAPIToken(apiToken)),
+		api: cf.NewClient(
+			option.WithBaseURL(cloudAPIBase()),
+			option.WithAPIToken(apiToken),
+			option.WithHeaderDel("X-Auth-Key"),
+			option.WithHeaderDel("X-Auth-Email"),
+			option.WithHeaderDel("X-Auth-User-Service-Key"),
+			option.WithHTTPClient(&http.Client{Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}),
+		),
 		accountID: accountID,
 	}
 }

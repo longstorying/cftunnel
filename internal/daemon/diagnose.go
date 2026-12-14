@@ -3,6 +3,7 @@ package daemon
 import (
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -13,12 +14,12 @@ const diagnoseTimeout = 5 * time.Second
 
 // DiagnoseResult 诊断总结果
 type DiagnoseResult struct {
-	Cloudflared CloudflaredCheck  `json:"cloudflared"`
-	API         APICheck          `json:"api"`
-	Routes      []RouteDiagnose   `json:"routes"`
-	Total       int               `json:"total"`
-	Passed      int               `json:"passed"`
-	Failed      int               `json:"failed"`
+	Cloudflared CloudflaredCheck `json:"cloudflared"`
+	API         APICheck         `json:"api"`
+	Routes      []RouteDiagnose  `json:"routes"`
+	Total       int              `json:"total"`
+	Passed      int              `json:"passed"`
+	Failed      int              `json:"failed"`
 }
 
 // CloudflaredCheck cloudflared 二进制和进程检测
@@ -101,7 +102,9 @@ func checkCloudflared() CloudflaredCheck {
 	c.Path = path
 
 	// 获取版本
-	out, err := exec.Command(path, "version").CombinedOutput()
+	probe := exec.Command(path, "version")
+	probe.Env = cloudflaredEnv(os.Environ(), "")
+	out, err := probe.CombinedOutput()
 	if err == nil {
 		c.Version = strings.TrimSpace(string(out))
 	}

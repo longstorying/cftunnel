@@ -3,6 +3,8 @@
 package service
 
 import (
+	"bytes"
+	"encoding/xml"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,40 +28,40 @@ const plistTmpl = `<?xml version="1.0" encoding="UTF-8"?>
     <string>{{.Label}}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{{.BinPath}}</string>
+        <string>{{xml .BinPath}}</string>
         <string>tunnel</string>
         <string>--protocol</string>
         <string>http2</string>
         <string>run</string>
-        <string>--token</string>
-        <string>{{.Token}}</string>
+        <string>--token-file</string>
+        <string>{{xml .TokenFile}}</string>
     </array>
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>{{.LogPath}}</string>
+    <string>{{xml .LogPath}}</string>
     <key>StandardErrorPath</key>
-    <string>{{.LogPath}}</string>
+    <string>{{xml .LogPath}}</string>
 </dict>
 </plist>
 `
 
-func (l *Launchd) Install(binPath, token string) error {
+func (l *Launchd) Install(binPath, tokenFile string) error {
 	home, _ := os.UserHomeDir()
 	data := map[string]string{
-		"Label":   plistName,
-		"BinPath": binPath,
-		"Token":   token,
-		"LogPath": filepath.Join(home, "Library/Logs/cftunnel.log"),
+		"Label":     plistName,
+		"BinPath":   binPath,
+		"TokenFile": tokenFile,
+		"LogPath":   filepath.Join(home, "Library/Logs/cftunnel.log"),
 	}
 	f, err := os.Create(l.plistPath())
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := template.Must(template.New("").Parse(plistTmpl)).Execute(f, data); err != nil {
+	if err := template.Must(template.New("").Funcs(template.FuncMap{"xml": escapeXML}).Parse(plistTmpl)).Execute(f, data); err != nil {
 		return err
 	}
 	return exec.Command("launchctl", "load", l.plistPath()).Run()
@@ -77,4 +79,10 @@ func (l *Launchd) Running() bool {
 
 func New() Service {
 	return &Launchd{}
+}
+
+func escapeXML(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
 }

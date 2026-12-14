@@ -3,112 +3,178 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
+	"github.com/cloudflare/cloudflare-go/v6/zones"
 	"github.com/qingchencloud/cftunnel/internal/cfapi"
 	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/spf13/cobra"
 )
 
-var addDomain string
-
 func init() {
-	addCmd.Flags().StringVar(&addDomain, "domain", "", "完整域名 (如 webhook.example.com)")
-	addCmd.MarkFlagRequired("domain")
-	bindAuthFlags(addCmd)
+	addCmd.Flags().String("domain", "", "精确域名，如 wiki.example.com（不能是通配符或路径）")
+	bindAccessFlags(addCmd)
+	_ = addCmd.MarkFlagRequired("domain")
+	_ = addCmd.MarkFlagRequired("allow-email")
 	rootCmd.AddCommand(addCmd)
 }
 
-// findZoneForDomain 通过遍历账户 Zone 列表匹配域名（支持多级 TLD）
-func findZoneForDomain(client *cfapi.Client, ctx context.Context, domain string) (*cfapi.ZoneInfo, error) {
-	zoneList, err := client.ListZones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, z := range zoneList {
-		if domain == z.Name || strings.HasSuffix(domain, "."+z.Name) {
-			return &cfapi.ZoneInfo{ID: z.ID, Name: z.Name}, nil
-		}
-	}
-	return nil, fmt.Errorf("未找到域名 %s 对应的 Zone，请确认域名已添加到 Cloudflare", domain)
-}
-
 var addCmd = &cobra.Command{
-	Use:   "add <名称> <端口>",
-	Short: "添加路由（自动创建 CNAME + 更新 ingress）",
-	Args:  cobra.ExactArgs(2),
+	Use:     "add <名称> <端口> --domain <域名> --allow-email <邮箱>",
+	Short:   "通过 Cloudflare Access 保护本地 HTTP 服务，再添加命名路由和 DNS",
+	Long:    "使用已有 Zero Trust 组织和登录方式。先创建或核对 Access 应用和允许登录的邮箱，再配置隧道 JWT 校验及 DNS。\n只连接 http://127.0.0.1:<端口>；拒绝接管已有 DNS 记录或冲突的 Access 应用。",
+	Example: "  cftunnel add wiki 8080 --domain wiki.example.com --allow-email alice@example.com",
+	Args:    cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		auth, err := authFromFlags(cmd, false)
+		emails, err := accessEmails(cmd)
 		if err != nil {
 			return err
 		}
-		name, port := args[0], args[1]
-		service := "http://localhost:" + port
+		domain, _ := cmd.Flags().GetString("domain")
+		route, err := newCloudRoute(args[0], domain, args[1])
+		if err != nil {
+			return err
+		}
 		cfg, credentials, unlock, err := beginCloudEdit()
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		if cfg.Tunnel.ID == "" {
-			return fmt.Errorf("请先运行 cftunnel init && cftunnel create <名称>")
-		}
-		route := config.RouteConfig{Name: name, Hostname: addDomain, Service: service, Auth: auth}
-		if _, err := ingressRules(append(cfg.Routes, route), cloudGatewayPort(cfg.Tunnel.ID)); err != nil {
+		if err := requireCloudCredentials(credentials); err != nil {
 			return err
 		}
-
 		client := cfapi.New(credentials.APIToken, credentials.AccountID)
-		ctx := cmd.Context()
-
-		// 查找域名对应的 Zone（支持多级 TLD）
-		zone, err := findZoneForDomain(client, ctx, addDomain)
-		if err != nil {
+		if err := addAccessRoute(cmd.Context(), client, cfg, route, emails, cfg.Save); err != nil {
 			return err
 		}
-
-		// 检查 DNS 记录是否已存在
-		target := cfg.Tunnel.ID + ".cfargotunnel.com"
-		existingRecordID, err := client.FindDNSRecord(ctx, zone.ID, addDomain)
-		if err != nil {
-			return err
-		}
-		if err := reserveProtectedHost(client, ctx, cfg, route); err != nil {
-			return err
-		}
-
-		var recordID string
-		if existingRecordID != "" {
-			// 记录已存在,更新
-			fmt.Printf("DNS 记录已存在,正在更新 %s → %s\n", addDomain, target)
-			if err := client.UpdateCNAME(ctx, zone.ID, existingRecordID, addDomain, target); err != nil {
-				return err
-			}
-			recordID = existingRecordID
-		} else {
-			// 记录不存在,创建
-			fmt.Printf("正在创建 DNS 记录 %s → %s\n", addDomain, target)
-			recordID, err = client.CreateCNAME(ctx, zone.ID, addDomain, target)
-			if err != nil {
-				return err
-			}
-		}
-
-		route.ZoneID, route.DNSRecordID = zone.ID, recordID
-
-		// 保存路由
-		cfg.Routes = append(cfg.Routes, route)
-		if err := cfg.Save(); err != nil {
-			return err
-		}
-
-		if auth != nil {
-			// 受保护域名在写入 DNS 前已同步，网关会读取新保存的路由。
-			warnPendingAuth(cfg, cloudGatewayPort(cfg.Tunnel.ID))
-		} else if err := pushIngress(client, ctx, cfg); err != nil {
-			return fmt.Errorf("推送 ingress 失败: %w（DNS 和本地路由已保存；排查后可用 cftunnel up %s 重试同步）", err, name)
-		}
-
-		fmt.Printf("路由已添加: %s → %s (%s)\n", addDomain, service, name)
+		fmt.Printf("已添加 Access 路由: %s → %s (%s)；如未启动隧道，请执行 cftunnel up\n", route.Hostname, route.Service, route.Name)
 		return nil
 	},
+}
+
+func newCloudRoute(name, domain, port string) (config.RouteConfig, error) {
+	name, port = strings.TrimSpace(name), strings.TrimSpace(port)
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if name == "" || strings.HasPrefix(name, "-") || strings.IndexFunc(name, unicode.IsControl) != -1 {
+		return config.RouteConfig{}, fmt.Errorf("路由名称无效")
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 || port != strconv.FormatUint(p, 10) {
+		return config.RouteConfig{}, fmt.Errorf("端口必须是 1-65535 的十进制整数")
+	}
+	route := config.RouteConfig{Name: name, Hostname: domain, Service: "http://127.0.0.1:" + port}
+	return route, route.ValidateOrigin()
+}
+
+type addRouteClient interface {
+	accessRouteClient
+	AccountID() string
+	ListZones(context.Context) ([]zones.Zone, error)
+	FindDNSRecord(context.Context, string, string) (string, error)
+	CreateCNAME(context.Context, string, string, string) (string, error)
+	DeleteOwnedCNAME(context.Context, string, string, string, string) error
+}
+
+// Use the most specific zone for the selected account, not the first suffix
+// returned to a token which may be able to access several accounts.
+func findZoneForDomain(client addRouteClient, ctx context.Context, domain string) (*cfapi.ZoneInfo, error) {
+	zoneList, err := client.ListZones(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var best *zones.Zone
+	for i := range zoneList {
+		z := &zoneList[i]
+		if z.Account.ID != client.AccountID() || z.Name == "" || (domain != z.Name && !strings.HasSuffix(domain, "."+z.Name)) {
+			continue
+		}
+		if best == nil || len(z.Name) > len(best.Name) {
+			best = z
+		}
+	}
+	if best == nil || best.ID == "" || best.Paused || best.Status != "active" {
+		return nil, fmt.Errorf("当前账户中未找到与 %s 对应且正常启用的 Cloudflare Zone", domain)
+	}
+	return &cfapi.ZoneInfo{ID: best.ID, Name: best.Name}, nil
+}
+
+// Both wizard and add follow the same order. A new hostname must never
+// receive DNS before its Access policy and protected ingress are confirmed.
+func addAccessRoute(ctx context.Context, client addRouteClient, cfg *config.Config, route config.RouteConfig, emails []string, save func() error) error {
+	if cfg.Tunnel.ID == "" {
+		return fmt.Errorf("请先创建隧道: cftunnel create <名称>")
+	}
+	if err := route.ValidateOrigin(); err != nil {
+		return err
+	}
+	pending := route
+	pending.Disabled = true
+	if _, err := ingressRules(append(slices.Clone(cfg.Routes), pending)); err != nil {
+		return err
+	}
+	zone, err := findZoneForDomain(client, ctx, route.Hostname)
+	if err != nil {
+		return err
+	}
+	existing, err := client.FindDNSRecord(ctx, zone.ID, route.Hostname)
+	if err != nil {
+		return err
+	}
+	if existing != "" {
+		return fmt.Errorf("%s 已有 DNS 记录，已拒绝覆盖；请使用未占用的域名", route.Hostname)
+	}
+	if err := verifyActiveAccess(ctx, client, cfg.Routes); err != nil {
+		return err
+	}
+	route.Access, err = client.EnsureAccess(ctx, route.Hostname, emails)
+	if err != nil {
+		return fmt.Errorf("未确认 Access 应用和策略，隧道路由和 DNS 未修改: %w", err)
+	}
+	if err := route.ValidateAccess(); err != nil {
+		return err
+	}
+	// Validate before calling reserveProtectedHost, so rollback only runs
+	// after a remote write was actually attempted.
+	if _, err := ingressRules(append(slices.Clone(cfg.Routes), route)); err != nil {
+		return err
+	}
+	if err := reserveProtectedHost(client, ctx, cfg, route); err != nil {
+		return cleanupFailedAdd(ctx, client, cfg, route, false, err)
+	}
+
+	route.ZoneID = zone.ID
+	route.DNSRecordID, err = client.CreateCNAME(ctx, zone.ID, route.Hostname, cfg.Tunnel.ID+".cfargotunnel.com")
+	if err != nil || route.DNSRecordID == "" {
+		if err == nil {
+			err = fmt.Errorf("Cloudflare 未返回 DNS 记录 ID")
+		}
+		return cleanupFailedAdd(ctx, client, cfg, route, false, fmt.Errorf("DNS 创建未确认，请核对是否有残留记录: %w", err))
+	}
+	prior := cfg.Routes
+	cfg.Routes = append(cfg.Routes, route)
+	if err := save(); err != nil {
+		cfg.Routes = prior
+		return cleanupFailedAdd(ctx, client, cfg, route, true, fmt.Errorf("保存路由失败: %w", err))
+	}
+	return nil
+}
+
+// Only delete a record we positively know was created by this invocation.
+// Never delete an Access application or policy: it can still protect traffic.
+func cleanupFailedAdd(ctx context.Context, client addRouteClient, cfg *config.Config, route config.RouteConfig, created bool, cause error) error {
+	undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	if err := pushIngress(client, undo, cfg); err != nil {
+		cause = fmt.Errorf("%w；恢复原隧道路由未确认: %v", cause, err)
+	}
+	if created {
+		if err := client.DeleteOwnedCNAME(undo, route.ZoneID, route.DNSRecordID, route.Hostname, cfg.Tunnel.ID+".cfargotunnel.com"); err != nil {
+			cause = fmt.Errorf("%w；清理新 DNS 记录未确认: %v", cause, err)
+		}
+	}
+	return fmt.Errorf("%w；Access 应用及策略已保留", cause)
 }

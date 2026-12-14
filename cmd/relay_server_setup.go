@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/huh"
-	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/qingchencloud/cftunnel/internal/sshutil"
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
@@ -83,10 +82,11 @@ func runRelayServerSetup(cmd *cobra.Command, args []string) error {
 	}
 
 	serverAddr := fmt.Sprintf("%s:%d", sshCfg.Host, setupFrpsPort)
-	cfg, err := config.Load()
+	cfg, unlock, err := beginRelayEdit()
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	cfg.Relay.Server = serverAddr
 	cfg.Relay.Token = token
 	if err := cfg.Save(); err != nil {

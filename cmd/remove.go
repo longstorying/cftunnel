@@ -13,7 +13,7 @@ func init() {
 
 var removeCmd = &cobra.Command{
 	Use:   "remove <名称>",
-	Short: "删除路由（清理 DNS + ingress）",
+	Short: "删除路由（清理 DNS 和 ingress，保留 Access 应用）",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -27,22 +27,22 @@ var removeCmd = &cobra.Command{
 			return fmt.Errorf("路由 %s 不存在", name)
 		}
 
+		if err := requireCloudCredentials(credentials); err != nil {
+			return err
+		}
 		client := cfapi.New(credentials.APIToken, credentials.AccountID)
 		ctx := cmd.Context()
 
 		// 先停用目标，避免 DNS 清理或最后一次同步失败时仍有可用的旧规则。
-		if err := setRouteEnabled(ctx, client, cfg, name, false, cloudGatewayPort(cfg.Tunnel.ID), cfg.Save); err != nil {
+		if err := setRouteEnabled(ctx, client, cfg, name, false, cfg.Save); err != nil {
 			return err
 		}
-		if route.DNSRecordID != "" && route.ZoneID != "" {
-			fmt.Printf("正在删除 DNS 记录 %s...\n", route.Hostname)
-			if err := client.DeleteDNSRecord(ctx, route.ZoneID, route.DNSRecordID); err != nil {
-				// 上一次调用可能已删掉记录，但尚未写回配置。
-				id, lookupErr := client.FindDNSRecord(ctx, route.ZoneID, route.Hostname)
-				if lookupErr != nil || id == route.DNSRecordID {
-					return fmt.Errorf("路由已停用并保留配置，请重试删除 DNS: %w", err)
-				}
-			}
+		if route.DNSRecordID == "" || route.ZoneID == "" {
+			return fmt.Errorf("路由已停用并保留配置，缺少 DNS 信息，无法确认记录归属")
+		}
+		fmt.Printf("正在删除 DNS 记录 %s...\n", route.Hostname)
+		if err := client.DeleteOwnedCNAME(ctx, route.ZoneID, route.DNSRecordID, route.Hostname, cfg.Tunnel.ID+".cfargotunnel.com"); err != nil {
+			return fmt.Errorf("路由已停用并保留配置，DNS 删除未确认，请核对后重试: %w", err)
 		}
 
 		cfg.RemoveRoute(name)

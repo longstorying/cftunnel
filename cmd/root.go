@@ -12,7 +12,7 @@ var Version = "dev"
 
 var rootCmd = &cobra.Command{
 	Use:     "cftunnel",
-	Short:   "Cloudflare Tunnel 一键管理工具",
+	Short:   "Cloudflare Access-only Tunnel 管理工具",
 	Version: Version,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		checkWindowsVersion()
