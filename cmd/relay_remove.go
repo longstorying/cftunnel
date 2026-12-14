@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/spf13/cobra"
 )
 
@@ -17,10 +16,11 @@ var relayRemoveCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		cfg, err := config.Load()
+		cfg, unlock, err := beginRelayEdit()
 		if err != nil {
 			return err
 		}
+		defer unlock()
 		if !cfg.RemoveRelayRule(name) {
 			return fmt.Errorf("规则 %q 不存在", name)
 		}

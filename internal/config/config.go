@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -16,6 +19,9 @@ type Config struct {
 	Relay       RelayConfig       `yaml:"relay,omitempty"`
 	Cloudflared CloudflaredConfig `yaml:"cloudflared"`
 	SelfUpdate  SelfUpdateConfig  `yaml:"self_update"`
+
+	// Load() 的环境变量覆盖只在内存生效；任何通过 Save() 的后续编辑都不应泄漏这些值。
+	env *envOverlay
 }
 
 type AuthConfig struct {
@@ -30,30 +36,13 @@ type TunnelConfig struct {
 }
 
 type RouteConfig struct {
-	Name        string     `yaml:"name"`
-	Hostname    string     `yaml:"hostname"`
-	Service     string     `yaml:"service"`
-	ZoneID      string     `yaml:"zone_id"`
-	DNSRecordID string     `yaml:"dns_record_id"`
-	Auth        *AuthProxy `yaml:"auth,omitempty"`
-	Disabled    bool       `yaml:"disabled,omitempty"` // 旧配置未指定时仍启用
-}
-
-// AuthProxy 鉴权代理配置
-type AuthProxy struct {
-	Username     string `yaml:"username,omitempty"`
-	Password     string `yaml:"password,omitempty"`
-	SigningKey   string `yaml:"signing_key,omitempty"`
-	CookieTTL    int    `yaml:"cookie_ttl,omitempty"`    // 秒，默认 86400
-	BearerSHA256 string `yaml:"bearer_sha256,omitempty"` // 与密码模式互斥，不保存 Bearer 原文
-}
-
-// CookieTTLOrDefault 返回 Cookie 有效期（秒），默认 86400
-func (a *AuthProxy) CookieTTLOrDefault() int {
-	if a.CookieTTL > 0 {
-		return a.CookieTTL
-	}
-	return 86400
+	Name        string        `yaml:"name"`
+	Hostname    string        `yaml:"hostname"`
+	Service     string        `yaml:"service"`
+	ZoneID      string        `yaml:"zone_id"`
+	DNSRecordID string        `yaml:"dns_record_id"`
+	Access      *AccessConfig `yaml:"access,omitempty"`
+	Disabled    bool          `yaml:"disabled,omitempty"`
 }
 
 // RelayConfig 中继模式配置
@@ -139,38 +128,103 @@ func LoadForCloudEdit() (*Config, AuthConfig, error) {
 	return cfg, runtime.Auth, nil
 }
 
+// 不接受可被其他用户替换的配置目录，也不跟随配置文件或数据目录的符号链接。
+// Windows 的权限取决于目录继承的 ACL，不能依赖 POSIX 权限位。
+func checkDir() error {
+	info, err := os.Lstat(Dir())
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0) {
+		return fmt.Errorf("配置目录必须为不可被其他用户写入的普通目录: %s", Dir())
+	}
+	return VerifyPrivateACLPath(Dir())
+}
+
+// PrepareDir creates and checks the runtime directory before lock, state and secret writes.
+func PrepareDir() error {
+	if err := ensureConfigDir(Dir()); err != nil {
+		return err
+	}
+	return checkDir()
+}
+
+// VerifySecretFile checks the actual open file, not just its filename.
+func VerifySecretFile(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return fmt.Errorf("凭证须为仅所有者可访问的普通文件")
+	}
+	return verifySecretFileACL(f)
+}
+
 func loadFile() (*Config, error) {
-	data, err := os.ReadFile(Path())
+	if err := checkDir(); err != nil {
+		if os.IsNotExist(err) {
+			return defaultConfig(), nil
+		}
+		return nil, err
+	}
+	info, err := os.Lstat(Path())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return defaultConfig(), nil
 		}
 		return nil, err
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return nil, fmt.Errorf("配置文件须为仅所有者可读写的普通文件（Unix: chmod 600 %s）", Path())
+	}
+	f, err := os.Open(Path())
+	if err != nil {
 		return nil, err
 	}
-	// 老配置没有新字段时默认启用启动检查，用户显式写 false 仍保持关闭。
-	var raw map[string]interface{}
-	if yaml.Unmarshal(data, &raw) == nil {
-		section, hasSection := raw["self_update"].(map[string]interface{})
-		if !hasSection || section["auto_check"] == nil {
-			cfg.SelfUpdate.AutoCheck = true
-		}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(info, actual) || actual.Mode() != info.Mode() {
+		return nil, fmt.Errorf("读取时配置文件已被替换或更改权限")
 	}
-	return &cfg, nil
+	if err := VerifySecretFile(f); err != nil {
+		return nil, fmt.Errorf("拒绝读取不安全的 config.yml: %w", err)
+	}
+	var cfg *Config
+	decoder := yaml.NewDecoder(f)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil || cfg == nil {
+		// YAML 错误可能带有凭据的原文，不能直接打印。
+		return nil, fmt.Errorf("config.yml 格式无效或含旧字段；不再支持路由 auth，请先备份并用 Access-only 配置重建")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("config.yml 只允许单份 YAML 配置")
+	}
+	return cfg, nil
 }
 
 func defaultConfig() *Config {
 	return &Config{
-		Version:    1,
-		SelfUpdate: SelfUpdateConfig{AutoCheck: true},
+		Version: 2,
 	}
+}
+
+type envValues struct {
+	auth          AuthConfig
+	server, token string
+}
+
+func (c *Config) credentials() envValues {
+	return envValues{c.Auth, c.Relay.Server, c.Relay.Token}
+}
+
+type envOverlay struct {
+	disk, runtime envValues
 }
 
 // applyEnvOverrides 用环境变量覆盖配置（CI/CD 和 Docker 场景）
 func (c *Config) applyEnvOverrides() {
+	disk := c.credentials()
 	if v := os.Getenv("CFTUNNEL_API_TOKEN"); v != "" {
 		c.Auth.APIToken = v
 	}
@@ -183,23 +237,56 @@ func (c *Config) applyEnvOverrides() {
 	if v := os.Getenv("CFTUNNEL_RELAY_TOKEN"); v != "" {
 		c.Relay.Token = v
 	}
+	if current := c.credentials(); current != disk {
+		c.env = &envOverlay{disk, current}
+	}
+}
+
+// 为保留的 Relay 命令等处理 Load 后的保存，不把临时环境变量写入磁盘。
+func (c Config) persisted() Config {
+	if e := c.env; e != nil {
+		if c.Auth.APIToken == e.runtime.auth.APIToken {
+			c.Auth.APIToken = e.disk.auth.APIToken
+		}
+		if c.Auth.AccountID == e.runtime.auth.AccountID {
+			c.Auth.AccountID = e.disk.auth.AccountID
+		}
+		if c.Relay.Server == e.runtime.server {
+			c.Relay.Server = e.disk.server
+		}
+		if c.Relay.Token == e.runtime.token {
+			c.Relay.Token = e.disk.token
+		}
+	}
+	return c
 }
 
 func (c *Config) Save() error {
-	if err := os.MkdirAll(Dir(), 0700); err != nil {
+	if err := PrepareDir(); err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(c)
+	data, err := yaml.Marshal(c.persisted())
 	if err != nil {
 		return err
 	}
-	// 运行中的鉴权网关也会读配置。先完整写入同目录临时文件，再替换旧文件。
+	// 先完整写入同目录的 0600 临时文件，再替换旧文件。
 	tmp, err := os.CreateTemp(Dir(), ".config-*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	if err := protectConfigFile(tmp); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("无法保护配置凭证: %w", err)
+	}
+	if err := VerifySecretFile(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}

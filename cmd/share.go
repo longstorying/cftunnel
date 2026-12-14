@@ -9,8 +9,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// shareFlags are deliberately available on both quick and preset so the
-// terminal workflow matches the desktop client's one-click sharing actions.
+// shareFlags controls explicit address sharing; it does not change Access policies.
 type shareFlags struct {
 	qr       bool
 	telegram bool

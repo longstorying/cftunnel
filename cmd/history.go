@@ -33,7 +33,7 @@ func init() {
 				fmt.Println("暂无最近端口记录")
 				return nil
 			}
-			fmt.Println("最近使用的端口（执行 cftunnel quick <端口> 可再次启动）:")
+			fmt.Println("最近使用的端口（Cloud 路由用 cftunnel list 查看，启停请指定路由名称）:")
 			for i, item := range items {
 				fmt.Printf("%d. %-6s %-5s %s\n", i+1, item.Port, item.Mode, item.LastUsed.Local().Format("2006-01-02 15:04"))
 			}

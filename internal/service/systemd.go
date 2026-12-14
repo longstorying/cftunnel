@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 )
 
 type Systemd struct{}
@@ -16,19 +18,21 @@ func (s *Systemd) unitPath() string {
 	return "/etc/systemd/system/" + unitName + ".service"
 }
 
-func (s *Systemd) Install(binPath, token string) error {
+func (s *Systemd) Install(binPath, tokenFile string) error {
 	unit := fmt.Sprintf(`[Unit]
 Description=Cloudflare Tunnel (cftunnel)
 After=network.target
 
 [Service]
-ExecStart=%s tunnel --protocol http2 run --token %s
+ExecStart=%s tunnel --protocol http2 run --token-file %s
+NoNewPrivileges=true
+UMask=0077
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-`, binPath, token)
+`, quoteSystemdArg(binPath), quoteSystemdArg(tokenFile))
 
 	if err := os.WriteFile(s.unitPath(), []byte(unit), 0644); err != nil {
 		return err
@@ -50,4 +54,10 @@ func (s *Systemd) Running() bool {
 
 func New() Service {
 	return &Systemd{}
+}
+
+// ExecStart expands specifiers and environment variables even inside quotes.
+func quoteSystemdArg(path string) string {
+	path = strings.NewReplacer("%", "%%", "$", "$$").Replace(path)
+	return strconv.Quote(path)
 }

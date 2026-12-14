@@ -10,17 +10,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/qingchencloud/cftunnel/internal/config"
 )
 
-// Config-scoped lease distinguishes the live supervisor from a stale PID or
-// gateway address left behind by an abruptly exited process.
+// Config-scoped lease distinguishes the live supervisor from a stale PID.
 type CloudState struct {
 	SupervisorPID  int    `json:"supervisor_pid"`
 	CloudflaredPID int    `json:"cloudflared_pid"`
-	GatewayPort    int    `json:"gateway_port"`
 	TunnelID       string `json:"tunnel_id"`
 }
 
@@ -46,7 +45,7 @@ func tryCloudFileLock(name string) (*os.File, bool, error) {
 // AcquireRouteLock serializes config and ingress writes by local CLI commands.
 // Close the returned file to release the lock, including on failure.
 func AcquireRouteLock() (*os.File, error) {
-	if err := os.MkdirAll(config.Dir(), 0700); err != nil {
+	if err := config.PrepareDir(); err != nil {
 		return nil, err
 	}
 	f, available, err := tryCloudFileLock("cloud-routes.lock")
@@ -74,7 +73,6 @@ func CloudRuntime() (CloudState, bool) {
 	}
 	state, err = readCloudState()
 	if err != nil || state.SupervisorPID <= 0 || state.CloudflaredPID <= 0 ||
-		state.GatewayPort <= 0 || state.GatewayPort > 65535 ||
 		state.TunnelID == "" || !processRunning(state.SupervisorPID) || !processRunning(state.CloudflaredPID) {
 		return CloudState{}, false
 	}
@@ -115,9 +113,25 @@ func stopManagedCloud(state CloudState) error {
 	return fmt.Errorf("等待隧道停止超时，请检查 cftunnel logs")
 }
 
+// cloudflared needs its connector token, never the account management credentials.
+// Discard inherited tunnel flags too, including conflicting token-file settings.
+func cloudflaredEnv(env []string, token string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		key = strings.ToUpper(key)
+		if strings.HasPrefix(key, "CFTUNNEL_") || strings.HasPrefix(key, "CLOUDFLARE_") ||
+			strings.HasPrefix(key, "CF_API_") || strings.HasPrefix(key, "TUNNEL_") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "TUNNEL_TOKEN="+token)
+}
+
 // RunManagedCloud holds the local ownership lease while synchronizing ingress
-// and running cloudflared. The caller keeps its gateway open until we return.
-func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, port int, gatewayErrors <-chan error, syncIngress func() error, ready func(), output io.Writer) error {
+// and running cloudflared. It never starts a local authentication proxy.
+func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, syncIngress func() error, ready func(), output io.Writer) error {
 	f, held, err := cloudLease()
 	if err != nil {
 		return fmt.Errorf("打开隧道运行锁失败: %w", err)
@@ -126,7 +140,7 @@ func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, port int,
 		return fmt.Errorf("已有隧道正在启动或运行")
 	}
 	defer f.Close()
-	// Clear stale runtime data before making the new gateway discoverable.
+	// Clear stale runtime data before making the new process discoverable.
 	if err := os.Remove(managedCloudPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -138,7 +152,7 @@ func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, port int,
 	}
 
 	child := exec.Command(bin, "tunnel", "--protocol", "http2", "run")
-	child.Env = append(os.Environ(), "TUNNEL_TOKEN="+token, "TUNNEL_TOKEN_FILE=")
+	child.Env = cloudflaredEnv(os.Environ(), token)
 	child.Stdout, child.Stderr = output, output
 	if err := child.Start(); err != nil {
 		return fmt.Errorf("启动 cloudflared 失败: %w", err)
@@ -155,7 +169,7 @@ func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, port int,
 		}
 	}
 
-	state := CloudState{SupervisorPID: os.Getpid(), CloudflaredPID: child.Process.Pid, GatewayPort: port, TunnelID: tunnelID}
+	state := CloudState{SupervisorPID: os.Getpid(), CloudflaredPID: child.Process.Pid, TunnelID: tunnelID}
 	request := stopCloudPath(state.SupervisorPID)
 	_ = os.Remove(request)
 	defer os.Remove(request)
@@ -187,12 +201,6 @@ func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, port int,
 				return fmt.Errorf("cloudflared 已退出: %w", err)
 			}
 			return nil
-		case err := <-gatewayErrors:
-			killAndWait()
-			if err == nil {
-				return fmt.Errorf("鉴权代理已退出")
-			}
-			return fmt.Errorf("鉴权代理已退出: %w", err)
 		case <-ctx.Done():
 			killAndWait()
 			return nil

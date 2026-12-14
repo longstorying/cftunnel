@@ -8,17 +8,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var (
-	presetRelay bool
-	presetProto string
-	presetShare shareFlags
-)
-
 func init() {
 	presetCmd := &cobra.Command{
 		Use:     "preset [名称]",
 		Aliases: []string{"scenario", "template"},
-		Short:   "按常用场景一键启动隧道",
+		Short:   "列出常用端口；启动时仅支持显式选择自建 Relay",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 || strings.EqualFold(args[0], "list") {
@@ -26,22 +20,16 @@ func init() {
 				for _, item := range presets.All() {
 					fmt.Printf("  %-14s %-10s 端口 %-5s  (%s)\n", item.ID, item.Label, item.Port, item.Hint)
 				}
-				fmt.Println("示例: cftunnel preset frontend --share")
+				fmt.Println("仅自建中继可用: cftunnel preset frontend --relay（不经过 Cloudflare Access）")
 				return nil
 			}
 			item, ok := presets.Find(args[0])
 			if !ok {
 				return fmt.Errorf("未知场景 %q，请执行 cftunnel preset list 查看可用场景", args[0])
 			}
-			if presetRelay && presetShare.enabled() {
-				return fmt.Errorf("Relay 场景暂不支持二维码或浏览器分享，请使用 cftunnel share <公网地址>")
-			}
-			return startQuick(cmd, item.Port, presetRelay, presetProto, presetShare)
+			return startQuickRelay(cmd, item.Port)
 		},
 	}
-	bindAuthFlags(presetCmd)
-	presetCmd.Flags().BoolVar(&presetRelay, "relay", false, "使用中继模式（需先 relay init）")
-	presetCmd.Flags().StringVar(&presetProto, "proto", "tcp", "中继协议 (tcp/udp)，仅 --relay 时有效")
-	presetShare.bind(presetCmd)
+	bindQuickRelayFlags(presetCmd)
 	rootCmd.AddCommand(presetCmd)
 }
