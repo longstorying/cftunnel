@@ -1,9 +1,9 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
-	"os"
-	"text/tabwriter"
+	"io"
 
 	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/spf13/cobra"
@@ -21,27 +21,17 @@ var relayListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		if len(cfg.Relay.Rules) == 0 {
-			fmt.Println("暂无中继规则")
-			return nil
-		}
-
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "名称\t协议\t本地端口\t远程端口\t域名")
-		fmt.Fprintln(w, "----\t----\t--------\t--------\t----")
-		for _, r := range cfg.Relay.Rules {
-			remote := "-"
-			if r.RemotePort > 0 {
-				remote = fmt.Sprintf("%d", r.RemotePort)
-			}
-			domain := "-"
-			if r.Domain != "" {
-				domain = r.Domain
-			}
-			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n",
-				r.Name, r.Proto, r.LocalPort, remote, domain)
-		}
-		w.Flush()
-		return nil
+		return writeRelayRuleList(cmd.OutOrStdout(), cfg.Relay.Rules)
 	},
+}
+
+func writeRelayRuleList(w io.Writer, rules []config.RelayRule) error {
+	out := buildRelayList(rules, false)
+	if out == nil {
+		_, err := fmt.Fprintln(w, "暂无中继规则")
+		return err
+	}
+	b := bufio.NewWriter(w)
+	writeRelayTable(b, out.Rules)
+	return b.Flush()
 }

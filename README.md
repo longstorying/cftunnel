@@ -41,9 +41,10 @@ cftunnel add api --origin https://backend.example.net:9443 --domain api.example.
 | 命令 | 用途 |
 | --- | --- |
 | `cftunnel wizard -h` | 查看向导参数，`--port` 与 `--origin` 二选一 |
-| `cftunnel route access wiki -h` | 为已配置的路由创建或核对 Access 应用 |
+| `cftunnel route access -h` | 查看已有路由的 Access 邮箱白名单用法 |
 | `cftunnel down wiki` / `cftunnel up wiki` | 只停用 / 启用 wiki，不移除 DNS 或重启其他路由 |
 | `cftunnel route stop wiki` / `cftunnel route start wiki` | 同上 |
+| `cftunnel route stop --all` | 停用此隧道**所有** Cloud 路由，保留 DNS 和 Access，不停止连接器。仅用于允许全部中断的专用隧道 |
 | `cftunnel up` | 默认在前台显示日志，按 Ctrl+C 停止 |
 | `cftunnel up -d` / `cftunnel up --detach` | 后台运行，使用 `cftunnel logs -f` 查看日志 |
 | `cftunnel list` / `cftunnel list --json` | 查看连接器、PID 及每条路由的启用设置和本机运行状态 |
@@ -51,6 +52,8 @@ cftunnel add api --origin https://backend.example.net:9443 --domain api.example.
 | `cftunnel remove wiki` | 删除 cftunnel 路由及其 DNS 设置，保留 Access 应用 |
 
 前台运行时，可从另一个终端执行 `list` 或 `down`。已启用不代表正在运行；“运行中”只表示匹配的本机连接器进程存活且路由已启用，不保证源站或外部访问正常。`up wiki` 不会启动整个隧道，也不能与 `-d` 同用。
+
+**旧路由升级：** 若 `list` 能读出多条已启用但 `unconfigured` 的路由，未启动连接器时会分别显示“已启用 / 未运行”。新版本不会自动公开这些路由或添加鉴权。请先阅读[多条旧路由的迁移步骤](docs/cloudflare-access.md#legacy-routes)，无需手改配置。表格按终端显示宽度对齐；窗口较窄时请拉宽窗口或使用 `list --json`。
 
 不兼容旧的 Cloud 密码、Bearer、公开路由和 `trycloudflare.com` Quick Tunnel。不要把旧版本当作回退渠道重新启动公开路由。Relay 是独立模式，不使用 Cloudflare Access；不要用 Relay 为同一个受保护服务开放另一个入口。
 

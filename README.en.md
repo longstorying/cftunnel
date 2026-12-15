@@ -41,9 +41,10 @@ Other valid examples include `http://192.168.1.20:8080` and `https://[2001:db8::
 | Command | Purpose |
 | --- | --- |
 | `cftunnel wizard -h` | Use either `--port` or `--origin` with the wizard |
-| `cftunnel route access wiki -h` | Create or verify Access for an existing route |
+| `cftunnel route access -h` | Show the Access email allowlist options for an existing route |
 | `cftunnel down wiki` / `cftunnel up wiki` | Disable or enable wiki without dropping other routes or editing DNS |
 | `cftunnel route stop wiki` / `cftunnel route start wiki` | Same route-local operations |
+| `cftunnel route stop --all` | Disable **all** Cloud routes without deleting DNS or Access or stopping the connector. Only for a dedicated tunnel during an approved outage |
 | `cftunnel up` | Stream logs in the foreground by default. Press Ctrl+C to stop |
 | `cftunnel up -d` / `cftunnel up --detach` | Start in the background. Follow logs with `cftunnel logs -f` |
 | `cftunnel list` / `cftunnel list --json` | Inspect the local connector PID, route configuration and runtime status |
@@ -51,6 +52,8 @@ Other valid examples include `http://192.168.1.20:8080` and `https://[2001:db8::
 | `cftunnel remove wiki` | Remove the cftunnel route and DNS entry, keeping the Access application |
 
 With foreground mode, use another terminal for `list` or `down`. An enabled route can be stopped. A running route means its local connector process is alive and the route is enabled, not that the origin or public URL is reachable. `up wiki` does not start the connector and cannot be combined with `-d`.
+
+**Upgrading older routes:** With the connector stopped, an enabled route without Access remains `unconfigured` but reports `stopped`. To migrate several such routes, read the [outage and migration notes](docs/cloudflare-access.md#legacy-routes) first. Disable all routes with `cftunnel route stop --all`, then bind each interactive route using `cftunnel route access wiki --allow-email alice@example.com` and re-enable it with `cftunnel up wiki` (substitute your own name and email). Check each result before proceeding. Do not enable automation clients that cannot complete interactive sign-in. Run `cftunnel up` only if the connector is stopped. The table uses terminal display widths; use a wider window or `list --json` if rows wrap.
 
 Legacy Cloud passwords, Bearer credentials, unauthenticated routes, and public Quick Tunnels are not supported. Relay is separate and is not protected by Cloudflare Access. Do not point it at an origin that must be reachable only through Access.
 
