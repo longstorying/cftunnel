@@ -20,20 +20,37 @@ For Windows, build with `go build -trimpath -o cftunnel.exe .`. Do not use the o
 cftunnel init --account <account-id>
 cftunnel create my-tunnel
 cftunnel add wiki 8080 --domain wiki.example.com --allow-email alice@example.com
-cftunnel up
+cftunnel up -d
+cftunnel list
 ```
 
 `init` supports a masked token prompt and `--token-file` for unattended use. You can also use `CFTUNNEL_API_TOKEN` and `CFTUNNEL_ACCOUNT_ID` in the environment. Do not share actual tokens in chat or on a command line.
 
+### Forward to a hostname or IP
+
+`--domain` names the public Access application. `--origin` tells the connector where to send requests. For example, to add a route to another host:
+
+```sh
+cftunnel add api --origin https://backend.example.net:9443 --domain api.example.com --allow-email alice@example.com
+```
+
+Other valid examples include `http://192.168.1.20:8080` and `https://[2001:db8::20]:8443`. The positional port remains a shortcut for `http://127.0.0.1:PORT`; do not combine it with `--origin`. Supply only a trusted origin you are authorized to use. **Access protects the published hostname, not direct connections to the origin.** Prefer HTTPS between hosts and restrict direct access at the origin to the connector or your private network.
+
+### Start, inspect and stop
+
 | Command | Purpose |
 | --- | --- |
-| `cftunnel wizard -h` | See the domain, port, and permitted email options |
+| `cftunnel wizard -h` | Use either `--port` or `--origin` with the wizard |
 | `cftunnel route access wiki -h` | Create or verify Access for an existing route |
 | `cftunnel down wiki` / `cftunnel up wiki` | Disable or enable wiki without dropping other routes or editing DNS |
 | `cftunnel route stop wiki` / `cftunnel route start wiki` | Same route-local operations |
-| `cftunnel list` / `cftunnel status --json` | Inspect local configuration, not a live login test |
-| `cftunnel down` / `cftunnel up` | Stop or start the whole tunnel |
+| `cftunnel up` | Stream logs in the foreground by default. Press Ctrl+C to stop |
+| `cftunnel up -d` / `cftunnel up --detach` | Start in the background. Follow logs with `cftunnel logs -f` |
+| `cftunnel list` / `cftunnel list --json` | Inspect the local connector PID, route configuration and runtime status |
+| `cftunnel down` | Stop the whole tunnel |
 | `cftunnel remove wiki` | Remove the cftunnel route and DNS entry, keeping the Access application |
+
+With foreground mode, use another terminal for `list` or `down`. An enabled route can be stopped. A running route means its local connector process is alive and the route is enabled, not that the origin or public URL is reachable. `up wiki` does not start the connector and cannot be combined with `-d`.
 
 Legacy Cloud passwords, Bearer credentials, unauthenticated routes, and public Quick Tunnels are not supported. Relay is separate and is not protected by Cloudflare Access. Do not point it at an origin that must be reachable only through Access.
 

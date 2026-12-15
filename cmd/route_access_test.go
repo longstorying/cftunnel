@@ -34,6 +34,9 @@ func TestAccessOnlyFlags(t *testing.T) {
 			}
 			continue
 		}
+		if (path == "add" || path == "wizard") && (c.Flags().Lookup("origin") == nil || !strings.Contains(c.Example, "--origin")) {
+			t.Errorf("%s missing --origin or example", path)
+		}
 		if c.Flags().Lookup("allow-email") == nil {
 			t.Errorf("%s missing Access allowlist", path)
 		}
@@ -53,19 +56,48 @@ func TestAccessOnlyFlags(t *testing.T) {
 	}
 }
 
+func TestAddOriginAndPortArgs(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		ok   bool
+	}{
+		{"wiki 8080", true},
+		{"wiki --origin https://backend.example.test", true},
+		{"wiki --origin https://backend.example.test 8080", false},
+		{"wiki", false},
+		{"--origin http://backend", false},
+		{"wiki 8080 8081", false},
+	} {
+		c := &cobra.Command{Use: "add"}
+		c.Flags().String("origin", "", "")
+		if err := c.ParseFlags(strings.Fields(tc.args)); err != nil {
+			t.Fatal(err)
+		}
+		if err := addCmd.Args(c, c.Flags().Args()); (err == nil) != tc.ok {
+			t.Errorf("add %q: %v", tc.args, err)
+		}
+	}
+}
+
 func TestWizardRouteInput(t *testing.T) {
 	for _, tc := range []struct {
 		args string
 		ok   bool
 	}{
 		{"--domain WIKI.example.test --port 8080 --allow-email jane@example.test", true},
+		{"--domain wiki.example.test --origin HTTPS://Backend.example.test:8443/ --allow-email jane@example.test", true},
+		{"--domain wiki.example.test --origin https://wiki.example.test --allow-email jane@example.test", false},
+		{"--domain wiki.example.test --origin https://backend --port 8080 --allow-email jane@example.test", false},
+		{"--domain wiki.example.test --origin= --allow-email jane@example.test", false},
+		{"--domain wiki.example.test --allow-email jane@example.test", false},
+		{"--domain wiki.example.test --origin https://backend", false},
 		{"--domain *.example.test --port 8080 --allow-email jane@example.test", false},
 		{"--domain wiki.example.test --port 8080", false},
 		{"--domain wiki.example.test --port 0 --allow-email jane@example.test", false},
 		{"--domain wiki.example.test --port 8080 --allow-email *@example.test", false},
 	} {
 		c := &cobra.Command{Use: "wizard"}
-		for _, flag := range []string{"domain", "port", "name"} {
+		for _, flag := range []string{"domain", "port", "origin", "name"} {
 			c.Flags().String(flag, "", "")
 		}
 		bindAccessFlags(c)
@@ -76,8 +108,12 @@ func TestWizardRouteInput(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Fatalf("wizard accepted/rejected %q unexpectedly: %v", tc.args, err)
 		}
+		wantService := "http://127.0.0.1:8080"
+		if c.Flags().Changed("origin") {
+			wantService = "https://backend.example.test:8443"
+		}
 		if tc.ok && (route.Name != "wiki" || route.Hostname != "wiki.example.test" ||
-			route.Service != "http://127.0.0.1:8080" || !slices.Equal(allowed, []string{"jane@example.test"})) {
+			route.Service != wantService || !slices.Equal(allowed, []string{"jane@example.test"})) {
 			t.Fatal("unexpected wizard route or allowlist")
 		}
 	}
@@ -206,7 +242,7 @@ func TestAddAccessRouteOrdering(t *testing.T) {
 		t.Run("fail-"+tc.failAt, func(t *testing.T) {
 			f := &fakeAddAPI{failAt: tc.failAt, aud: "wiki-aud"}
 			cfg := &config.Config{Tunnel: config.TunnelConfig{ID: "tunnel"}}
-			r, err := newCloudRoute("wiki", "app.ops.example.test", "8080")
+			r, err := newOriginRoute("wiki", "app.ops.example.test", "https://backend.example.test:8443")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -224,7 +260,8 @@ func TestAddAccessRouteOrdering(t *testing.T) {
 			if tc.failAt != "" && len(cfg.Routes) != 0 {
 				t.Fatal("failed add modified local state")
 			}
-			if tc.failAt == "" && (len(cfg.Routes) != 1 || cfg.Routes[0].Access.AUD != "wiki-aud" || cfg.Routes[0].DNSRecordID != "created") {
+			if tc.failAt == "" && (len(cfg.Routes) != 1 || cfg.Routes[0].Access.AUD != "wiki-aud" || cfg.Routes[0].DNSRecordID != "created" ||
+				cfg.Routes[0].Service != r.Service || len(f.rules) != 1 || f.rules[0].Service != r.Service) {
 				t.Fatal("new route missing verified binding")
 			}
 		})

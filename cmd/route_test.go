@@ -169,7 +169,7 @@ func TestInvalidIngressNotPublished(t *testing.T) {
 		{"policy absent", func(r *config.RouteConfig) { r.Access.PolicySHA256 = "" }},
 		{"auth absent", func(r *config.RouteConfig) { r.Access = nil }},
 		{"wildcard", func(r *config.RouteConfig) { r.Hostname = "*.example.test" }},
-		{"nonloopback", func(r *config.RouteConfig) { r.Service = "http://10.0.0.1:1234" }},
+		{"unsupported protocol", func(r *config.RouteConfig) { r.Service = "tcp://10.0.0.1:1234" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, client := routeFixture(), &fakeIngress{}

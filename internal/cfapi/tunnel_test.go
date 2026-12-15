@@ -18,6 +18,8 @@ func TestAccessIngressWireFormatAndConfirmation(t *testing.T) {
 	const payload = `{"config":{"ingress":[
 		{"hostname":"api.example.test","service":"http://127.0.0.1:8001",
 		 "originRequest":{"access":{"required":true,"teamName":"my-team","audTag":["test-aud"]}}},
+		{"hostname":"remote.example.test","service":"https://backend.example.test:8443",
+		 "originRequest":{"httpHostHeader":"backend.example.test:8443","access":{"required":true,"teamName":"my-team","audTag":["remote-aud"]}}},
 		{"hostname":"off.example.test","service":"http_status:404"},
 		{"service":"http_status:404"}
 	]}}`
@@ -28,6 +30,8 @@ func TestAccessIngressWireFormatAndConfirmation(t *testing.T) {
 	routes := []IngressRule{
 		{Hostname: "api.example.test", Service: "http://127.0.0.1:8001",
 			Access: &config.AccessConfig{TeamName: "my-team", AUD: "test-aud", AppID: "verified-test-app", PolicySHA256: strings.Repeat("a", 64)}},
+		{Hostname: "remote.example.test", Service: "https://backend.example.test:8443",
+			Access: &config.AccessConfig{TeamName: "my-team", AUD: "remote-aud", AppID: "remote-test-app", PolicySHA256: strings.Repeat("b", 64)}},
 		{Hostname: "off.example.test", Service: "http_status:404"},
 	}
 	for _, tc := range []struct {
@@ -47,6 +51,13 @@ func TestAccessIngressWireFormatAndConfirmation(t *testing.T) {
 		{"wrong audience", strings.Replace(payload, "test-aud", "other", 1), false},
 		{"path only", strings.Replace(payload, `"originRequest"`, `"path":"/api","originRequest"`, 1), false},
 		{"wrong host", strings.Replace(payload, "api.example.test", "other.example.test", 1), false},
+		{"wrong remote service", strings.Replace(payload, "https://backend.example.test:8443", "http://backend.example.test:8443", 1), false},
+		{"wrong remote Host port", strings.Replace(payload, `"httpHostHeader":"backend.example.test:8443"`, `"httpHostHeader":"backend.example.test"`, 1), false},
+		{"missing remote Host", strings.Replace(payload, `"httpHostHeader":"backend.example.test:8443",`, "", 1), false},
+		{"remote TLS disabled", strings.Replace(payload, `"httpHostHeader"`, `"noTLSVerify":true,"httpHostHeader"`, 1), false},
+		{"remote TLS name changed", strings.Replace(payload, `"httpHostHeader"`, `"originServerName":"unrelated.test","httpHostHeader"`, 1), false},
+		{"global TLS disabled", strings.Replace(payload, `"ingress":`, `"originRequest":{"noTLSVerify":true},"ingress":`, 1), false},
+		{"global Host", strings.Replace(payload, `"ingress":`, `"originRequest":{"httpHostHeader":"other.example.test"},"ingress":`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +89,7 @@ func TestRejectUnprotectedIngressBeforeAPICall(t *testing.T) {
 	client := &Client{}
 	for _, r := range []IngressRule{
 		{Hostname: "open.example.test", Service: "http://127.0.0.1:8000"},
+		{Hostname: "open.example.test", Service: "https://backend.example.test:8443"},
 		{Hostname: "api.example.test", Service: "http://0.0.0.0:8000", Access: &config.AccessConfig{TeamName: "team", AUD: "aud", AppID: "verified-test-app", PolicySHA256: strings.Repeat("a", 64)}},
 		{Hostname: "*.example.test", Service: "http_status:404"},
 		{Hostname: "api.example.test", Service: "http_status:200"},

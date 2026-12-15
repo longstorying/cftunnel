@@ -10,7 +10,7 @@ import (
 
 func TestAccessValidation(t *testing.T) {
 	r := RouteConfig{Hostname: "api.example.test", Access: &AccessConfig{TeamName: "team-1", AUD: strings.Repeat("0a", 32), AppID: "app-1", PolicySHA256: strings.Repeat("1a", 32)}}
-	for _, svc := range []string{"http://127.0.0.1:1", "http://[::1]:65535"} {
+	for _, svc := range []string{"http://127.0.0.1:1", "http://[::1]:65535", "http://localhost:123", "https://127.0.0.1:80", "http://127.0.0.1", "https://backend.example.test", "http://10.0.0.1:8080", "https://[2001:db8::1]:8443"} {
 		r.Service = svc
 		if err := r.ValidateAccess(); err != nil {
 			t.Errorf("%s: %v", svc, err)
@@ -18,9 +18,9 @@ func TestAccessValidation(t *testing.T) {
 	}
 	for _, svc := range []string{
 		"http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:0123",
-		"http://localhost:123", "http://api.example.test:123", "http://[::]:123", "http://0.0.0.0:123",
+		"http://api.example.test:123", "http://[::]:123", "http://0.0.0.0:123",
 		"http://127.0.0.1:8000/query", "http://127.0.0.1:8000?x", "http://127.0.0.1:8000#fragment",
-		"https://127.0.0.1:80", "http://u@127.0.0.1:80", "http://127.0.0.1", "http_status:200",
+		"http://u@127.0.0.1:80", "http_status:200",
 	} {
 		r.Service = svc
 		if err := r.ValidateAccess(); err == nil {

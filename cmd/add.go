@@ -17,25 +17,43 @@ import (
 
 func init() {
 	addCmd.Flags().String("domain", "", "精确域名，如 wiki.example.com（不能是通配符或路径）")
+	addCmd.Flags().String("origin", "", originHelp)
 	bindAccessFlags(addCmd)
 	_ = addCmd.MarkFlagRequired("domain")
 	_ = addCmd.MarkFlagRequired("allow-email")
 	rootCmd.AddCommand(addCmd)
 }
 
+const originHelp = "受信任的 HTTP(S) 源站，如 https://backend.example.net、http://10.0.0.8:8080 或 https://[2001:db8::8]:8443"
+
 var addCmd = &cobra.Command{
-	Use:     "add <名称> <端口> --domain <域名> --allow-email <邮箱>",
-	Short:   "通过 Cloudflare Access 保护本地 HTTP 服务，再添加命名路由和 DNS",
-	Long:    "使用已有 Zero Trust 组织和登录方式。先创建或核对 Access 应用和允许登录的邮箱，再配置隧道 JWT 校验及 DNS。\n只连接 http://127.0.0.1:<端口>；拒绝接管已有 DNS 记录或冲突的 Access 应用。",
-	Example: "  cftunnel add wiki 8080 --domain wiki.example.com --allow-email alice@example.com",
-	Args:    cobra.ExactArgs(2),
+	Use:   "add <名称> [端口] --domain <域名> --allow-email <邮箱>",
+	Short: "通过 Cloudflare Access 保护 HTTP(S) 源站，再添加命名路由和 DNS",
+	Long:  "使用已有 Zero Trust 组织和登录方式。先创建或核对 Access 应用和允许登录的邮箱，再配置隧道 JWT 校验及 DNS。\n端口简写为 http://127.0.0.1:<端口>，改用 --origin 可指定域名或 IP；二者不能同时使用。\n请仅使用受信任的源站，跨主机优先 HTTPS；Access 不保护其他直连入口。",
+	Example: "  cftunnel add wiki 8080 --domain wiki.example.com --allow-email alice@example.com\n" +
+		"  cftunnel add api --origin https://backend.example.net:8443 --domain api.example.com --allow-email alice@example.com",
+	Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.RangeArgs(1, 2)(cmd, args); err != nil {
+			return err
+		}
+		if (len(args) == 2) == cmd.Flags().Changed("origin") {
+			return fmt.Errorf("请提供本地端口或 --origin 源站地址，二选一")
+		}
+		return nil
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		emails, err := accessEmails(cmd)
 		if err != nil {
 			return err
 		}
 		domain, _ := cmd.Flags().GetString("domain")
-		route, err := newCloudRoute(args[0], domain, args[1])
+		var route config.RouteConfig
+		if cmd.Flags().Changed("origin") {
+			origin, _ := cmd.Flags().GetString("origin")
+			route, err = newOriginRoute(args[0], domain, origin)
+		} else {
+			route, err = newCloudRoute(args[0], domain, args[1])
+		}
 		if err != nil {
 			return err
 		}
@@ -57,16 +75,25 @@ var addCmd = &cobra.Command{
 }
 
 func newCloudRoute(name, domain, port string) (config.RouteConfig, error) {
-	name, port = strings.TrimSpace(name), strings.TrimSpace(port)
+	port = strings.TrimSpace(port)
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 || port != strconv.FormatUint(p, 10) {
+		return config.RouteConfig{}, fmt.Errorf("端口必须是 1-65535 的十进制整数；指定其他源站请用 --origin")
+	}
+	return newOriginRoute(name, domain, "http://127.0.0.1:"+port)
+}
+
+func newOriginRoute(name, domain, raw string) (config.RouteConfig, error) {
+	name = strings.TrimSpace(name)
 	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 	if name == "" || strings.HasPrefix(name, "-") || strings.IndexFunc(name, unicode.IsControl) != -1 {
 		return config.RouteConfig{}, fmt.Errorf("路由名称无效")
 	}
-	p, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || p == 0 || port != strconv.FormatUint(p, 10) {
-		return config.RouteConfig{}, fmt.Errorf("端口必须是 1-65535 的十进制整数")
+	origin, err := config.ParseHTTPOrigin(raw)
+	if err != nil {
+		return config.RouteConfig{}, err
 	}
-	route := config.RouteConfig{Name: name, Hostname: domain, Service: "http://127.0.0.1:" + port}
+	route := config.RouteConfig{Name: name, Hostname: domain, Service: origin.Service}
 	return route, route.ValidateOrigin()
 }
 
@@ -110,6 +137,9 @@ func addAccessRoute(ctx context.Context, client addRouteClient, cfg *config.Conf
 	}
 	if err := route.ValidateOrigin(); err != nil {
 		return err
+	}
+	if origin, err := config.ParseHTTPOrigin(route.Service); err == nil && origin.HostHeader != "" && strings.HasPrefix(origin.Service, "http://") {
+		fmt.Println("提示：连接器到该源站使用明文 HTTP；仅限可信网络，建议改用 HTTPS。")
 	}
 	pending := route
 	pending.Disabled = true

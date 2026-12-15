@@ -152,6 +152,7 @@ func RunManagedCloud(ctx context.Context, bin, tunnelID, token string, syncIngre
 	}
 
 	child := exec.Command(bin, "tunnel", "--protocol", "http2", "run")
+	prepareManagedConnector(child)
 	child.Env = cloudflaredEnv(os.Environ(), token)
 	child.Stdout, child.Stderr = output, output
 	if err := child.Start(); err != nil {
