@@ -1,8 +1,8 @@
 package relay
 
 import (
-	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -107,7 +107,11 @@ func checkRule(r config.RelayRule, server string) RuleCheckResult {
 	}
 
 	// 检测本地服务
-	localAddr := fmt.Sprintf("%s:%d", localIP, r.LocalPort)
+	// Accept bracketed IPv6 from older hand-written configurations, too.
+	if len(localIP) > 2 && localIP[0] == '[' && localIP[len(localIP)-1] == ']' {
+		localIP = localIP[1 : len(localIP)-1]
+	}
+	localAddr := net.JoinHostPort(localIP, strconv.Itoa(r.LocalPort))
 	conn, err := net.DialTimeout("tcp", localAddr, checkTimeout)
 	if err == nil {
 		conn.Close()
@@ -118,8 +122,13 @@ func checkRule(r config.RelayRule, server string) RuleCheckResult {
 
 	// 检测远程穿透端口
 	if r.RemotePort > 0 && server != "" {
-		host, _, _ := net.SplitHostPort(server)
-		remoteAddr := fmt.Sprintf("%s:%d", host, r.RemotePort)
+		host, port, err := net.SplitHostPort(server)
+		if err != nil || host == "" || port == "" {
+			// Never probe a local port by accident when the remote address is malformed.
+			rc.RemoteErr = "中继服务器地址无效"
+			return rc
+		}
+		remoteAddr := net.JoinHostPort(host, strconv.Itoa(r.RemotePort))
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", remoteAddr, checkTimeout)
 		if err == nil {

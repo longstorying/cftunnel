@@ -29,6 +29,7 @@ type CloudStatus struct {
 	TunnelName string        `json:"tunnel_name"`
 	TunnelID   string        `json:"tunnel_id"`
 	Running    bool          `json:"running"`
+	State      string        `json:"state"`
 	PID        int           `json:"pid,omitempty"`
 	Routes     []RouteStatus `json:"routes"`
 }
@@ -63,6 +64,7 @@ type RuleStatus struct {
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "查看进程及本地路由目标状态（不查询远端策略）",
+	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
@@ -82,29 +84,26 @@ var statusCmd = &cobra.Command{
 	},
 }
 
+// Use a single runtime snapshot, the same tunnel matching rules and the
+// same origin redaction as list. Keep the original status route schema.
+func cloudStatus(cfg *config.Config, rt daemon.CloudState, alive bool) *CloudStatus {
+	local := buildCloudList(cfg, rt, alive)
+	cs := &CloudStatus{
+		TunnelName: local.TunnelName, TunnelID: local.TunnelID,
+		Running: local.Running, State: local.State, PID: local.PID,
+	}
+	for _, r := range local.Routes {
+		cs.Routes = append(cs.Routes, r.RouteStatus)
+	}
+	return cs
+}
+
 func buildStatus(cfg *config.Config) StatusOutput {
 	var out StatusOutput
 
-	if cfg.Tunnel.ID != "" {
-		cs := &CloudStatus{
-			TunnelName: cfg.Tunnel.Name,
-			TunnelID:   cfg.Tunnel.ID,
-			Running:    daemon.Running(),
-		}
-		if cs.Running {
-			cs.PID = daemon.PID()
-		}
-		for _, r := range cfg.Routes {
-			cs.Routes = append(cs.Routes, RouteStatus{
-				Name:     r.Name,
-				Hostname: r.Hostname,
-				Service:  r.Service,
-				Auth:     r.ValidateAccess() == nil,
-				AuthMode: authMode(r),
-				Enabled:  !r.Disabled,
-			})
-		}
-		out.Cloud = cs
+	if cfg.Tunnel.ID != "" || len(cfg.Routes) > 0 {
+		rt, alive := daemon.CloudRuntime()
+		out.Cloud = cloudStatus(cfg, rt, alive)
 	}
 
 	if cfg.Relay.Server != "" {
@@ -139,16 +138,16 @@ func printStatus(out StatusOutput) {
 	if out.Cloud != nil {
 		cs := out.Cloud
 		fmt.Println("Cloud 模式（路由为本地目标状态，非远端确认）")
-		fmt.Printf("  隧道: %s (%s)\n", cs.TunnelName, cs.TunnelID)
+		fmt.Printf("  隧道: %s (%s)\n", terminalText(cs.TunnelName), terminalText(cs.TunnelID))
 		if cs.Running {
 			fmt.Printf("  状态: ✓ 运行中 (PID: %d)\n", cs.PID)
 		} else {
-			fmt.Println("  状态: ✗ 已停止")
+			fmt.Printf("  状态: %s\n", localStateLabel(cs.State))
 		}
 		fmt.Printf("  路由: %d 条\n", len(cs.Routes))
 		for _, r := range cs.Routes {
 			auth := " [" + r.AuthMode + "]"
-			fmt.Printf("    %s [%s] %s → %s%s\n", r.Name, routeState(r.Enabled), r.Hostname, r.Service, auth)
+			fmt.Printf("    %s [%s] %s → %s%s\n", terminalText(r.Name), routeState(r.Enabled), terminalText(r.Hostname), terminalText(r.Service), auth)
 		}
 	}
 
@@ -159,7 +158,7 @@ func printStatus(out StatusOutput) {
 	if out.Relay != nil {
 		rs := out.Relay
 		fmt.Println("Relay 模式")
-		fmt.Printf("  服务器: %s\n", rs.Server)
+		fmt.Printf("  服务器: %s\n", terminalText(rs.Server))
 		if rs.Running {
 			fmt.Printf("  状态:   ✓ 运行中 (PID: %d)\n", rs.PID)
 		} else {
@@ -174,7 +173,7 @@ func printStatus(out StatusOutput) {
 			if r.Domain != "" {
 				remote = r.Domain
 			}
-			fmt.Printf("    %-8s %s  :%d → %s\n", r.Name, r.Proto, r.LocalPort, remote)
+			fmt.Printf("    %-8s %s  :%d → %s\n", terminalText(r.Name), terminalText(r.Proto), r.LocalPort, terminalText(remote))
 		}
 	}
 }

@@ -44,6 +44,25 @@ cftunnel route access wiki --allow-email alice@example.com --allow-email bob@exa
 
 此命令只有在现有应用配置与所要求的保护相符时才复用它，不会自动覆写冲突策略。旧密码/旧 Bearer 不会生效；不要把旧凭证当成 Access 登录凭证。这里管理的 Access 应用只接受约定的邮箱名单策略，不支持追加其他策略（包括 Service Auth）或将旧 Bearer 作为机器凭据；策略不符时重新核验会失败。
 
+<a id="legacy-routes"></a>
+### 多条旧路由一起迁移（0.9.1 起）
+
+适用于 `cftunnel list` 能读出多条已启用但鉴权为 `unconfigured` 的路由。此时直接逐条配置会被其他未受保护的路由阻止；升级程序不会自动改动访问策略。若配置文件包含不兼容的旧字段或权限检查失败，先解决读取问题，不要用 `reset`、`destroy` 清空配置。
+
+1. 确认这是 **cftunnel 独占管理、允许所有入口中断** 的隧道。核对本机路由清单完整，私下备份配置，检查上文的令牌权限和登录方式。每次同步都会替换整个隧道的入口规则；不要在其他工具或机器也管理该入口时执行。
+2. 执行 `cftunnel route stop --all`。这会保留 DNS、Access 应用和连接器进程，把当前配置的所有 Cloud 路由置为停用并同步 404。不改变独立的 Relay。若远端未确认，本地也会继续显示已停用，**不能假定已阻断流量**；先重试同一命令，确认成功再继续。
+3. 下面假设有两条面向浏览器的路由 wiki 和 docs。按实际路由名和完整的邮箱白名单替换示例，逐条执行，任何一步失败都先停止。设置 Access 不会顺带启用路由；确认每条配置成功后再启用。
+
+```sh
+cftunnel route access wiki --allow-email alice@example.com
+cftunnel route access docs --allow-email alice@example.com
+cftunnel up wiki
+cftunnel up docs
+cftunnel list
+```
+
+4. 只有连接器未运行时才执行 `cftunnel up` 或 `cftunnel up -d`。用隐私窗口验证访问控制（见第 4 节）。不支持交互式邮箱登录的自动化客户端请保持停用，不要用旧 Bearer 或替代入口绕开 Access。
+
 ## 3. 运行、停止和查看状态
 
 ```sh
@@ -57,7 +76,7 @@ cftunnel list --json
 
 - **整个隧道**：`cftunnel up` 默认占用前台并输出日志，Ctrl+C 可停止；另一个终端也可执行 `cftunnel down`。需要后台运行时改用 `cftunnel up -d` 或 `cftunnel up --detach`，日志用 `cftunnel logs -f` 查看。原先依赖 `up` 自动返回的脚本需加 `-d`。
 - **单条路由**：`up wiki` 只启用路由，不负责启动进程，不与 `-d` 同用。要彻底移除该域名的路由和 DNS，用 `cftunnel remove wiki`，Access 应用及策略予以保留。
-- **本机状态**：`list` 显示本机连接器状态、运行时 PID，以及每条路由的本地配置和运行状态。`list --json` 的 `scope` 为 `local`，每条路由包含 `enabled`、`running` 和 `state`。`running` 表示已启用且对应隧道的本机连接器进程在运行，`stopped` 表示已启用但未运行，`disabled` 表示本地已停用，`unknown` 表示配置或隧道匹配状态无法确认。
+- **本机状态**：`list` 显示本机连接器状态、运行时 PID，以及每条路由的本地配置和运行状态。`list --json` 的 `scope` 为 `local`，每条路由包含 `enabled`、`running` 和 `state`。`running` 表示已启用且对应隧道的本机连接器进程在运行，`stopped` 表示已启用但未运行，`disabled` 表示本地已停用。未配置鉴权（`auth_mode: unconfigured`）的已启用路由在连接器停止时也显示 `stopped`。连接器运行但无法确认该路由配置，或本机连接器与配置的隧道不能匹配时，才显示 `unknown`。`status --json` 的 `cloud.state` 与 `list --json` 的连接器状态一致。
 - `list` 不连接源站或 Cloudflare，不能确认隧道已连通、路由已同步或授权生效。`diagnose` 仍检查 Cloudflare API 和公开域名，但只对回环 IP 做本地端口检查，其他源站显示跳过。
 
 ## 4. 本机防护和验证

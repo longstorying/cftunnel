@@ -1,14 +1,18 @@
 package cmd
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
-	"text/tabwriter"
+	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/qingchencloud/cftunnel/internal/config"
 	"github.com/qingchencloud/cftunnel/internal/daemon"
 	"github.com/qingchencloud/cftunnel/internal/relay"
+	"github.com/rivo/uniseg"
 	"github.com/spf13/cobra"
 )
 
@@ -22,6 +26,8 @@ var listCmd = &cobra.Command{
 	Short: "列出路由配置和本机运行状态",
 	Long: "显示本机隧道进程、路由启停配置及 Relay 规则。\n" +
 		"运行中表示配置已启用且本机对应连接器进程在运行，不代表源站或公网可用。\n" +
+		"未运行表示对应连接器已停止，即使鉴权未配置（unconfigured）也会显示未运行。\n" +
+		"状态未知表示无法匹配本机隧道，或连接器运行但路由配置不完整。\n" +
 		"已停用是本地目标状态；若同步失败，远端可能仍可访问。此命令不发起网络探测。",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -64,6 +70,25 @@ type listedRoute struct {
 }
 
 func buildRouteList(cfg *config.Config, rt daemon.CloudState, alive, relayAlive bool) routeList {
+	out := buildCloudList(cfg, rt, alive)
+	out.Relay = buildRelayList(cfg.Relay.Rules, relayAlive)
+	return out
+}
+
+func buildRelayList(rules []config.RelayRule, running bool) *listedRelay {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := &listedRelay{Running: running, Rules: make([]RuleStatus, 0, len(rules))}
+	for _, r := range rules {
+		out.Rules = append(out.Rules, RuleStatus{
+			Name: r.Name, Proto: r.Proto, LocalPort: r.LocalPort, RemotePort: r.RemotePort, Domain: r.Domain,
+		})
+	}
+	return out
+}
+
+func buildCloudList(cfg *config.Config, rt daemon.CloudState, alive bool) routeList {
 	out := routeList{
 		Scope: "local", TunnelID: cfg.Tunnel.ID, TunnelName: cfg.Tunnel.Name,
 		State: "stopped", Routes: make([]listedRoute, 0, len(cfg.Routes)),
@@ -84,7 +109,8 @@ func buildRouteList(cfg *config.Config, rt daemon.CloudState, alive, relayAlive 
 		switch {
 		case r.Disabled:
 			state = "disabled"
-		case mode != "access":
+		case out.Running && mode != "access":
+			// Missing metadata rules out claiming "running", not "stopped".
 			state = "unknown"
 		}
 		out.Routes = append(out.Routes, listedRoute{
@@ -94,14 +120,6 @@ func buildRouteList(cfg *config.Config, rt daemon.CloudState, alive, relayAlive 
 			},
 			Running: state == "running", State: state,
 		})
-	}
-	if len(cfg.Relay.Rules) > 0 {
-		out.Relay = &listedRelay{Running: relayAlive}
-		for _, r := range cfg.Relay.Rules {
-			out.Relay.Rules = append(out.Relay.Rules, RuleStatus{
-				Name: r.Name, Proto: r.Proto, LocalPort: r.LocalPort, RemotePort: r.RemotePort, Domain: r.Domain,
-			})
-		}
 	}
 	return out
 }
@@ -130,7 +148,7 @@ func writeRouteList(w io.Writer, out routeList, asJSON bool) error {
 		_, err := fmt.Fprintln(w, "暂无路由或规则")
 		return err
 	}
-	t := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	t := bufio.NewWriter(w)
 	if hasCloud {
 		fmt.Fprintf(t, "Cloud 本机连接器：%s", localStateLabel(out.State))
 		if out.Running {
@@ -140,11 +158,12 @@ func writeRouteList(w io.Writer, out routeList, asJSON bool) error {
 		if len(out.Routes) == 0 {
 			fmt.Fprintln(t, "暂无 Cloud 路由")
 		} else {
-			fmt.Fprintln(t, "名称\t域名\t源站\t鉴权\t本地配置\t运行状态")
+			rows := [][]string{{"名称", "域名", "源站", "鉴权", "本地配置", "运行状态"}}
 			for _, r := range out.Routes {
-				fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Name, r.Hostname, r.Service,
-					r.AuthMode, routeState(r.Enabled), localStateLabel(r.State))
+				rows = append(rows, []string{r.Name, r.Hostname, r.Service,
+					r.AuthMode, routeState(r.Enabled), localStateLabel(r.State)})
 			}
+			writeListTable(t, rows)
 			fmt.Fprintln(t, "按本机配置和进程判断，非远端确认；同步失败时已停用路由仍可能可访问。")
 		}
 	}
@@ -157,17 +176,53 @@ func writeRouteList(w io.Writer, out routeList, asJSON bool) error {
 			label = "运行中"
 		}
 		fmt.Fprintf(t, "Relay 本机进程：%s\n", label)
-		fmt.Fprintln(t, "名称\t协议\t本地端口\t远程端口\t域名")
-		for _, r := range out.Relay.Rules {
-			remote, domain := "-", "-"
-			if r.RemotePort > 0 {
-				remote = fmt.Sprintf("%d", r.RemotePort)
-			}
-			if r.Domain != "" {
-				domain = r.Domain
-			}
-			fmt.Fprintf(t, "%s\t%s\t%d\t%s\t%s\n", r.Name, r.Proto, r.LocalPort, remote, domain)
-		}
+		writeRelayTable(t, out.Relay.Rules)
 	}
 	return t.Flush()
+}
+
+func writeRelayTable(w *bufio.Writer, rules []RuleStatus) {
+	rows := [][]string{{"名称", "协议", "本地端口", "远程端口", "域名"}}
+	for _, r := range rules {
+		remote, domain := "-", "-"
+		if r.RemotePort > 0 {
+			remote = strconv.Itoa(r.RemotePort)
+		}
+		if r.Domain != "" {
+			domain = r.Domain
+		}
+		rows = append(rows, []string{r.Name, r.Proto, strconv.Itoa(r.LocalPort), remote, domain})
+	}
+	writeListTable(w, rows)
+}
+
+// writeListTable pads by terminal cells, not bytes or runes. rows starts with
+// the header and is private to the renderer; JSON retains the original values.
+func writeListTable(w *bufio.Writer, rows [][]string) {
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for i, cell := range row {
+			row[i] = terminalText(cell)
+			widths[i] = max(widths[i], uniseg.StringWidth(row[i]))
+		}
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			w.WriteString(cell)
+			if i < len(row)-1 {
+				w.WriteString(strings.Repeat(" ", widths[i]-uniseg.StringWidth(cell)+2))
+			}
+		}
+		w.WriteByte('\n')
+	}
+}
+
+func terminalText(cell string) string {
+	// A control character in a name must not split a row or move the cursor.
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
+			return '?'
+		}
+		return r
+	}, cell)
 }
