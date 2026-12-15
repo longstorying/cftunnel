@@ -1,3 +1,4 @@
+version: 2
 project_name: cftunnel
 
 builds:
@@ -8,16 +9,16 @@ builds:
       - -s -w -X github.com/qingchencloud/cftunnel/cmd.Version={{.Version}}
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: checksums.txt
 
 release:
   github:
-    owner: qingchencloud
+    owner: longstorying
     name: cftunnel

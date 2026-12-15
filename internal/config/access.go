@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -21,8 +20,6 @@ var (
 	dnsLabel     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	audTag       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	policyDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
-	// 只接受规范的回环地址；不允许用户名、路径、查询、片段或解析 DNS。
-	originURL = regexp.MustCompile(`^http://(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$`)
 )
 
 func ValidateAccessTeam(team string) error {
@@ -61,12 +58,15 @@ func (r RouteConfig) ValidateOrigin() error {
 	if err := ValidateAccessHostname(r.Hostname); err != nil {
 		return err
 	}
-	m := originURL.FindStringSubmatch(r.Service)
-	if m == nil {
-		return fmt.Errorf("源服务仅支持 http://127.0.0.1:端口 或 http://[::1]:端口")
+	origin, err := ParseHTTPOrigin(r.Service)
+	if err != nil {
+		return err
 	}
-	if _, err := strconv.ParseUint(m[2], 10, 16); err != nil {
-		return fmt.Errorf("源服务端口必须为 1-65535")
+	if origin.Name == r.Hostname {
+		return fmt.Errorf("源站不能与公开域名相同，请避免转发环路")
+	}
+	if r.Service != origin.Service {
+		return fmt.Errorf("源站地址必须使用规范的 HTTP(S) 地址（域名小写，IPv6 规范格式，不带尾斜杠）")
 	}
 	return nil
 }

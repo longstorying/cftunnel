@@ -76,7 +76,7 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 		if err := config.ValidateAccessHostname(r.Hostname); err != nil {
 			return err
 		}
-		// API 层再把关：除精确域名的 404，任何入口都必须指向受 Access 保护的回环服务。
+		// API 层再把关：除精确域名的 404，任何入口都必须指向经校验的 HTTP(S) 源站并要求 Access。
 		if r.Service == "http_status:404" {
 			if r.Access != nil {
 				return fmt.Errorf("停用规则不应包含源服务配置")
@@ -90,13 +90,23 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 		}
 		if a := r.Access; a != nil {
 			// 仅设置当前规则。Access 的授权策略在边缘执行，cloudflared 强制验证 JWT。
-			rule.OriginRequest = cf.F(zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequest{
+			origin, err := config.ParseHTTPOrigin(r.Service)
+			if err != nil {
+				return err
+			}
+			params := zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequest{
 				Access: cf.F(zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequestAccess{
 					Required: cf.F(true),
 					TeamName: cf.F(a.TeamName),
 					AUDTag:   cf.F([]string{a.AUD}),
 				}),
-			})
+			}
+			// Remote virtual hosts expect their own authority; cloudflared
+			// derives HTTPS certificate verification from the service URL.
+			if origin.HostHeader != "" {
+				params.HTTPHostHeader = cf.F(origin.HostHeader)
+			}
+			rule.OriginRequest = cf.F(params)
 		}
 		ingress = append(ingress, rule)
 	}
@@ -127,6 +137,10 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 		return fmt.Errorf("Cloudflare 未返回成功的入口配置确认")
 	}
 	result := response.Result
+	global := result.Config.OriginRequest
+	if global.NoTLSVerify || global.MatchSnItoHost || global.OriginServerName != "" || global.CAPool != "" || global.HTTPHostHeader != "" {
+		return fmt.Errorf("Cloudflare 返回了非预期的全局 Host 或 TLS 设置，未确认源站配置")
+	}
 	if len(result.Config.Ingress) != len(routes)+1 {
 		return fmt.Errorf("Cloudflare 返回的入口规则数不符，请重试并核对远端配置")
 	}
@@ -140,7 +154,14 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 			return fmt.Errorf("Cloudflare 未确认 %s 的目标规则，请重试并核对远端配置", route.Hostname)
 		}
 		if a := route.Access; a != nil {
-			got := rule.OriginRequest.Access
+			opts := rule.OriginRequest
+			// Reject a changed Host or any weakening/override of the normal
+			// service hostname and TLS trust store, including global settings.
+			if opts.HTTPHostHeader != ingress[i].OriginRequest.Value.HTTPHostHeader.Value ||
+				opts.NoTLSVerify || opts.MatchSnItoHost || opts.OriginServerName != "" || opts.CAPool != "" {
+				return fmt.Errorf("Cloudflare 未确认 %s 的源站 Host 或 TLS 设置", route.Hostname)
+			}
+			got := opts.Access
 			if !got.Required || got.TeamName != a.TeamName || len(got.AUDTag) != 1 || got.AUDTag[0] != a.AUD {
 				return fmt.Errorf("Cloudflare 返回的 %s 规则与所需 Access 配置不符，请核对远端配置", route.Hostname)
 			}

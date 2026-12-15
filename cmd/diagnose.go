@@ -21,7 +21,7 @@ func init() {
 var diagnoseCmd = &cobra.Command{
 	Use:   "diagnose",
 	Short: "诊断 Cloud 模式链路连通性",
-	Long:  "检测 cloudflared 状态、Cloudflare API 连通性、本地服务、DNS 解析和域名可达性。",
+	Long:  "检测 cloudflared 状态、Cloudflare API 连通性、回环 IP 服务、DNS 解析和域名可达性；不直连非回环源站或解析其域名。",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
@@ -91,7 +91,9 @@ func printDiagnose(r daemon.DiagnoseResult) {
 	fmt.Fprintln(w, "----\t----\t--------\t---\t-----")
 	for _, route := range r.Routes {
 		local := "✓"
-		if !route.LocalOK {
+		if route.LocalSkipped {
+			local = "- 非回环 IP，未直连"
+		} else if !route.LocalOK {
 			local = "✗ " + route.LocalErr
 		}
 		dns := "✓"
@@ -111,5 +113,5 @@ func printDiagnose(r daemon.DiagnoseResult) {
 	}
 	w.Flush()
 
-	fmt.Printf("\n结果: %d 条路由, %d 通 / %d 断\n", r.Total, r.Passed, r.Failed)
+	fmt.Printf("\n本地服务与 DNS: 共 %d 条，%d 通过 / %d 失败 / %d 跳过源站检查\n", r.Total, r.Passed, r.Failed, r.Skipped)
 }

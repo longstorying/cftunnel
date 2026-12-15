@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -78,41 +79,71 @@ var cloudRunnerCmd = &cobra.Command{
 	Hidden: true,
 	Args:   cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		lock, err := daemon.AcquireRouteLock()
-		if err != nil {
-			return err
-		}
-		release := func() {
-			if lock != nil {
-				_ = lock.Close()
-				lock = nil
-			}
-		}
-		defer release()
-		if daemon.Running() || service.New().Running() {
-			return fmt.Errorf("cloudflared 已在运行")
-		}
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := requireCloudCredentials(cfg.Auth); err != nil {
-			return err
-		}
-		if cfg.Tunnel.ID == "" || cfg.Tunnel.Token == "" {
-			return fmt.Errorf("缺少 Cloud 隧道配置")
-		}
-		bin, err := daemon.EnsureCloudflared()
-		if err != nil {
-			return err
-		}
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		push := func() error {
-			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			return pushVerifiedStartup(ctx, cfapi.New(cfg.Auth.APIToken, cfg.Auth.AccountID), cfg)
-		}
-		return daemon.RunManagedCloud(ctx, bin, cfg.Tunnel.ID, cfg.Tunnel.Token, push, release, os.Stdout)
+		return runCloudSupervisor(cmd, false)
 	},
+}
+
+func loadCloudStartupConfig() (*config.Config, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	if err := requireCloudCredentials(cfg.Auth); err != nil {
+		return nil, err
+	}
+	if cfg.Tunnel.ID == "" || cfg.Tunnel.Token == "" {
+		return nil, fmt.Errorf("请先运行 cftunnel init && cftunnel create <名称>")
+	}
+	if _, err := ingressRules(cfg.Routes); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// The foreground command itself owns the same runtime lease and state file as
+// the detached supervisor. Never hold the route-edit lock for the session.
+func runCloudSupervisor(cmd *cobra.Command, foreground bool) error {
+	lock, err := daemon.AcquireRouteLock()
+	if err != nil {
+		return err
+	}
+	release := func() {
+		if lock != nil {
+			_ = lock.Close()
+			lock = nil
+		}
+	}
+	defer release()
+	if daemon.Running() || service.New().Running() {
+		return fmt.Errorf("cloudflared 已在运行")
+	}
+	cfg, err := loadCloudStartupConfig()
+	if err != nil {
+		return err
+	}
+	bin, err := daemon.EnsureCloudflared()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	push := func() error {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		return pushVerifiedStartup(ctx, cfapi.New(cfg.Auth.APIToken, cfg.Auth.AccountID), cfg)
+	}
+	ready := func() {
+		release()
+		if foreground {
+			cmd.Println("cloudflared 已在前台启动；按 Ctrl+C 停止隧道")
+		}
+	}
+	err = daemon.RunManagedCloud(ctx, bin, cfg.Tunnel.ID, cfg.Tunnel.Token, push, ready, cmd.OutOrStdout())
+	// A terminal interrupt can reach the child and supervisor together. A
+	// requested shutdown should not surface as a connector failure.
+	var exitErr *exec.ExitError
+	if ctx.Err() == context.Canceled && errors.As(err, &exitErr) {
+		return nil
+	}
+	return err
 }

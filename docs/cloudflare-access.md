@@ -10,16 +10,31 @@
 
 ## 2. 发布服务
 
-先把源服务绑定到 **127.0.0.1:8080**，不要监听 `0.0.0.0`，也不要发布容器端口到所有网卡。若在 Docker 中运行源服务，例如映射 `127.0.0.1:8080:8080`，确保 cloudflared 所在环境实际能访问这个回环入口。
+如果应用和连接器在同一台主机，建议让应用只监听 **127.0.0.1:8080**。Docker 可映射 `127.0.0.1:8080:8080`，前提是 cloudflared 能从它所在的环境访问该端口。跨主机转发请看下方 `--origin` 示例。
 
 ```sh
 cftunnel init --account <ACCOUNT_ID>
 cftunnel create my-tunnel
 cftunnel add wiki 8080 --domain wiki.example.com --allow-email alice@example.com --allow-email bob@example.com
-cftunnel up
+cftunnel up -d
 ```
 
 把示例地址换成实际允许登录的邮箱和自有域名。每条 Cloud 路由只对应一个完整域名和一套 Access 配置，不支持通配符或只保护部分路径。邮箱名单至少一项；不配置就不发布。cftunnel 创建并核对 Access 应用/策略，再同步带 JWT 检查的 ingress，确认回读正确才创建 DNS；遇到已有不匹配的 Access 应用或任何已有 DNS 记录，拒绝覆盖。重新启用路由时会回读 Access 应用、AUD 和邮箱策略，未确认则不启用；停用不依赖 Access 应用读取成功。失败后可能留下一条 Access 应用或未发布的 ingress 配置，请核对报错后重试；CLI 不会为绕过失败而发布无鉴权路由。
+
+### 使用其他主机作为源站
+
+`--domain` 是访客使用的精确域名，`--origin` 是 **cloudflared 所在网络**可达的目标，不需要将目标暴露到公网。以下为三个独立示例，实际使用时替换域名、地址和邮箱：
+
+```sh
+cftunnel add api --origin https://backend.example.net:9443 --domain api.example.com --allow-email alice@example.com
+cftunnel add intranet --origin http://192.168.1.20:8080 --domain intranet.example.com --allow-email alice@example.com
+cftunnel add reports --origin 'https://[2001:db8::20]:8443' --domain reports.example.com --allow-email alice@example.com
+```
+
+- 原来的 `add wiki 8080` 是 `--origin http://127.0.0.1:8080` 的简写，二选一。`wizard` 同理，在 `--port` 和 `--origin` 中选一个。向导在已保存路由、尚无连接器运行时仍自动在后台启动。
+- 使用 `http://` 或 `https://`、主机名或单播 IP、可选端口（1–65535）。IPv6 使用方括号；国际化域名用 Punycode。省略端口时使用协议默认值。不要带账号、密码、子路径、查询参数或片段。
+- 不要将源站设为同一公开入口或经 DNS 别名指回该入口。CLI 拒绝相同的主机名，不主动解析其他别名或探测目标。不要发布管理接口、云实例元数据等敏感端点。
+- 非回环源站的 HTTP Host 设为目标主机及显式端口。优先用 HTTPS，证书必须与目标域名或 IP 匹配。本版本不跳过证书校验。HTTP 源站的最后一段网络连接没有加密，公网入口使用 HTTPS 也不能改变这一点。
 
 可用 `cftunnel wizard -h` 看新建向导。也可以对已有本机路由执行：
 
@@ -27,25 +42,28 @@ cftunnel up
 cftunnel route access wiki --allow-email alice@example.com --allow-email bob@example.com
 ```
 
-此命令只有在现有应用配置与所要求的保护相符时才复用它，不会自动覆写冲突策略。旧密码/旧 Bearer 不会生效；不要把旧凭证当成 Access 登录凭证。若有无人值守的 API 客户端，需另行配置 [Cloudflare Service Auth 和 Service Token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/) 并逐一验证；本 CLI 的邮箱名单流程不创建这类机器策略。
+此命令只有在现有应用配置与所要求的保护相符时才复用它，不会自动覆写冲突策略。旧密码/旧 Bearer 不会生效；不要把旧凭证当成 Access 登录凭证。这里管理的 Access 应用只接受约定的邮箱名单策略，不支持追加其他策略（包括 Service Auth）或将旧 Bearer 作为机器凭据；策略不符时重新核验会失败。
 
-## 3. 单路由启停
+## 3. 运行、停止和查看状态
 
 ```sh
 cftunnel down wiki
 cftunnel up wiki
 cftunnel list
-cftunnel status --json
+cftunnel list --json
 ```
 
 `down wiki` 把这一条域名的 ingress 改为 404，不改变其他路由的预期状态，不移除 DNS、Access 应用或重启整个隧道。Access 边缘仍可能先显示登录界面。传播后对新请求生效；已经建立的 WebSocket 不保证立即断开。若报“未确认”，代表远端可能尚未执行，不能把本机状态当作确认。重试同一条命令，并从可信客户端核对。
 
-不带名称的 `up` / `down` 管理整个隧道。要彻底移除该域名的 cftunnel 路由和 DNS，用 `cftunnel remove wiki`；保留 Access 应用及策略，不会误删账户里的授权对象。
+- **整个隧道**：`cftunnel up` 默认占用前台并输出日志，Ctrl+C 可停止；另一个终端也可执行 `cftunnel down`。需要后台运行时改用 `cftunnel up -d` 或 `cftunnel up --detach`，日志用 `cftunnel logs -f` 查看。原先依赖 `up` 自动返回的脚本需加 `-d`。
+- **单条路由**：`up wiki` 只启用路由，不负责启动进程，不与 `-d` 同用。要彻底移除该域名的路由和 DNS，用 `cftunnel remove wiki`，Access 应用及策略予以保留。
+- **本机状态**：`list` 显示本机连接器状态、运行时 PID，以及每条路由的本地配置和运行状态。`list --json` 的 `scope` 为 `local`，每条路由包含 `enabled`、`running` 和 `state`。`running` 表示已启用且对应隧道的本机连接器进程在运行，`stopped` 表示已启用但未运行，`disabled` 表示本地已停用，`unknown` 表示配置或隧道匹配状态无法确认。
+- `list` 不连接源站或 Cloudflare，不能确认隧道已连通、路由已同步或授权生效。`diagnose` 仍检查 Cloudflare API 和公开域名，但只对回环 IP 做本地端口检查，其他源站显示跳过。
 
 ## 4. 本机防护和验证
 
-- cftunnel 不运行用户鉴权代理。Cloudflare Access 负责身份验证和策略；cloudflared 只在回环转发前校验云端签发的 JWT 及其应用 AUD。见 [Protect with Access](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)。
-- 源服务监听回环地址是部署者必须完成的操作。cftunnel 核对目标地址，不会自动改动应用监听、防火墙、反向代理、Docker 或其他隧道；不要保留公网直连、旁路域名或 LAN 端口。
+- cftunnel 不运行用户鉴权代理。Cloudflare Access 负责身份验证和策略；cloudflared 在转发到本机或其他主机前均校验云端签发的 JWT 及其应用 AUD。见 [Protect with Access](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)。
+- **Access 保护的是公开域名，不是源站直连地址。** 只将请求转发到你授权并信任的目标，转发内容可能含 Cookie、授权头和身份信息。同机优先回环监听；跨主机请用私网、防火墙或源站访问控制限制直连，只放行连接器所需的流量。检查其他域名、容器映射和 Relay 入口，cftunnel 不会替你修改它们。
 - API 和隧道凭证与访问者凭证不同，在本机按需使用。不要把配置文件、令牌文件、日志或 `portable` 目录放在共享位置；Unix 下配置文件应为 `0600`，Windows 下 CLI 会检查配置目录和凭证文件的 ACL，只接受当前用户、SYSTEM 和本机管理员。不要放到共享目录。
 - 自动安装 cloudflared 只接受 [Cloudflare 官方发布](https://developers.cloudflare.com/tunnel/downloads/)的资产及其 SHA-256，不走第三方镜像。对先前安装的可执行文件，请自行确认它来自可信来源。
 - 请用普通用户运行 `cftunnel up`，本版本不注册特权系统服务；若已配置旧 Cloud 系统服务，先明确卸载后再切换。Windows 不从 PATH 运行 cloudflared，只用通过权限检查的本机私有目录内的版本。

@@ -3,11 +3,14 @@ package daemon
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/qingchencloud/cftunnel/internal/config"
 )
 
 const diagnoseTimeout = 5 * time.Second
@@ -20,6 +23,7 @@ type DiagnoseResult struct {
 	Total       int              `json:"total"`
 	Passed      int              `json:"passed"`
 	Failed      int              `json:"failed"`
+	Skipped     int              `json:"skipped,omitempty"`
 }
 
 // CloudflaredCheck cloudflared 二进制和进程检测
@@ -40,15 +44,16 @@ type APICheck struct {
 
 // RouteDiagnose 单条路由诊断
 type RouteDiagnose struct {
-	Name     string `json:"name"`
-	Hostname string `json:"hostname"`
-	Service  string `json:"service"`
-	LocalOK  bool   `json:"local_ok"`
-	LocalErr string `json:"local_err,omitempty"`
-	DNSOK    bool   `json:"dns_ok"`
-	DNSErr   string `json:"dns_err,omitempty"`
-	HTTPOK   bool   `json:"http_ok"`
-	HTTPErr  string `json:"http_err,omitempty"`
+	Name         string `json:"name"`
+	Hostname     string `json:"hostname"`
+	Service      string `json:"service"`
+	LocalOK      bool   `json:"local_ok"`
+	LocalSkipped bool   `json:"local_skipped,omitempty"`
+	LocalErr     string `json:"local_err,omitempty"`
+	DNSOK        bool   `json:"dns_ok"`
+	DNSErr       string `json:"dns_err,omitempty"`
+	HTTPOK       bool   `json:"http_ok"`
+	HTTPErr      string `json:"http_err,omitempty"`
 }
 
 // Diagnose 执行 Cloud 模式链路诊断
@@ -76,10 +81,13 @@ func Diagnose(routes []RouteInput) DiagnoseResult {
 	// 统计
 	result.Total = len(result.Routes)
 	for _, r := range result.Routes {
-		if r.LocalOK && r.DNSOK {
-			result.Passed++
-		} else {
+		switch {
+		case !r.DNSOK || !r.LocalOK && !r.LocalSkipped:
 			result.Failed++
+		case r.LocalSkipped:
+			result.Skipped++
+		default:
+			result.Passed++
 		}
 	}
 	return result
@@ -138,18 +146,23 @@ func diagnoseRoute(r RouteInput) RouteDiagnose {
 		Service:  r.Service,
 	}
 
-	// 检测本地服务
-	port := extractPort(r.Service)
-	if port != "" {
-		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, diagnoseTimeout)
-		if err == nil {
-			conn.Close()
-			d.LocalOK = true
+	// Only check literal loopback addresses. Do not turn diagnose into an
+	// arbitrary remote probe, or infer service health from a local port.
+	address, err := localOriginAddress(r.Service)
+	switch {
+	case err != nil:
+		d.LocalErr = "源站地址无效"
+		d.Service = "(无效的源站配置)"
+	case address == "":
+		d.LocalSkipped = true
+	default:
+		conn, err := net.DialTimeout("tcp", address, diagnoseTimeout)
+		if err != nil {
+			d.LocalErr = "不可达"
 		} else {
-			d.LocalErr = "未监听"
+			_ = conn.Close()
+			d.LocalOK = true
 		}
-	} else {
-		d.LocalErr = "无法解析端口"
 	}
 
 	// 检测 DNS
@@ -177,17 +190,25 @@ func diagnoseRoute(r RouteInput) RouteDiagnose {
 	return d
 }
 
-// extractPort 从 service 字符串提取端口号（如 http://localhost:3000 → 3000）
-func extractPort(service string) string {
-	// 去掉协议前缀
-	s := service
-	for _, prefix := range []string{"https://", "http://"} {
-		s = strings.TrimPrefix(s, prefix)
-	}
-	// 取 host:port 中的 port
-	_, port, err := net.SplitHostPort(s)
+// localOriginAddress returns "" for a remote origin (including DNS names).
+func localOriginAddress(raw string) (string, error) {
+	origin, err := config.ParseHTTPOrigin(raw)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return port
+	if ip := net.ParseIP(origin.Name); ip == nil || !ip.IsLoopback() {
+		return "", nil
+	}
+	u, err := url.Parse(origin.Service)
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(origin.Name, port), nil
 }
